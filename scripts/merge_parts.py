@@ -1,72 +1,499 @@
-"""Merge finished shard parts into one REVE layout, verify it, and write the manifest + report; relabel a dataset id
-in a merged Zarr store.
+# Authors: The EEGDash contributors.
+# License: BSD-3-Clause
+# Copyright the EEGDash contributors.
 
-  python merge_parts.py [merge] --parts $CONVROOT/parts --out $CONVROOT/memmap \
-      [--shards $CONVROOT/plan/v1/shards.tsv] [--allow-missing]
-  python merge_parts.py [merge] --parts $CONVROOT/parts_zarr --out $CONVROOT/zarr \
-      --name eegdash-corpus-v1 --shards $CONVROOT/plan/eegdash-corpus-v1.tsv [--results $OUTROOT/conversion/zarr]
-  python merge_parts.py relabel --store $CONVROOT/zarr/eegdash-corpus-v0.zarr --from i-care --to nm000289 \
-      [--parts $CONVROOT/parts_zarr] [--plans $CONVROOT/plan/eegdash-corpus-v0.tsv ...] [--side-only] [--dry-run]
-  python merge_parts.py licence --store $CONVROOT/zarr/eegdash-corpus-v1.zarr --table corpus/eegdash-corpus-v1.csv [--dry-run]
+"""Merge converted parts into one store, or extend a finished store with them.
 
-* Parts are taken in shards.tsv order (or sorted directory order); every part must carry `_DONE`
-  unless --allow-missing (then missing/incomplete parts are listed and skipped).
-* big_recording_index is renumbered globally; recording/stats/positions files are HARD-LINKED into
-  the output (same filesystem, no copy) - fall back to a copy if linking fails.
-* Verifies: file size == duration * n_chans * 4, stats size == n_sessions * 2 * n_chans * 4,
-  every session duration > 2000, no held-out dataset id anywhere.
-* Writes csv_recordings/{df_big,df_corrected,df_stats_tmp}.csv (+ df_stats.csv, the release's name),
-  manifest.csv (all manifest_part.csv rows with the new indices) and CONVERSION_REPORT.md.
+``<name>.zarr`` holds numbered buckets in part order, after any base buckets.
+The root attributes record the recipe and bucket index. The companion
+``<name>-buckets.csv`` mirrors the index. Each session's row in
+``<name>-manifest.csv`` names its bucket in ``big_recording_index``.
 
-Zarr parts (converter --format zarr) are detected and merged into one corpus store, <out>/<name>.zarr, from the parts
-named in --shards (required: the shard list is what defines a corpus; parts_zarr/ holds more than one corpus) and
---name (required: a store is published under its name, e.g. eegdash-corpus-v0, eegdash-corpus-v1), with the
-same guarantees: shard order, _DONE required, damaged parts refused, held-out ids refused, buckets renumbered 0..k-1 and
-hard-linked (only the small zarr.json metadata files are copied, so provenance can be added without touching the
-shard). Beside the store: <name>-buckets.csv, <name>-manifest.csv and <name>-CONVERSION_REPORT.md (outside it,
-because Zarr warns about any foreign file in a store; prefixed, because eegdash-corpus-v0 and -v1 share <out>).
---results DIR also copies those three files into DIR (created if needed; $OUTROOT/conversion/zarr, which results_sync
-brings to the laptop). Parts of the two formats cannot be mixed.
+:func:`merge_parts` checks recipe compatibility and duplicate datasets.
+It copies Zarr metadata so source attributes stay intact, and links or copies
+chunks. The staged store is checked before publication.
 
-relabel renames a dataset id where a merged Zarr store and its side files record it, without opening an array: the
-attributes `dataset` and `source_shard` of every bucket group labelled --from, the root attributes `datasets` and
-`buckets`, the `dataset`/`shard` columns of <name>-buckets.csv, `dataset_id` of <name>-manifest.csv, the id and shard
-names in <name>-CONVERSION_REPORT.md; shard names carrying the id as a prefix (i-care_046) become <to>_046. Each metadata
-file is rewritten whole and swapped in by rename, so a hard link into a part is never written through. --parts renames
-the part folders named after the id and rewrites the id inside every part named <from>_NNN or <to>_NNN (bucket and root
-attributes of samples.zarr, `dataset_id` of manifest_part.csv, `dataset` of summary.json), so a re-merge keeps <to>;
---plans rewrites the shard lists that name them (shard_id and dataset columns). --side-only rewrites the side files
-alone (copies kept elsewhere, e.g. in the repository). Everything is planned before anything is written: a target id
-that already labels other buckets is refused, and a second run changes nothing. The arrays, hence the store's
-`.verified` marker (file count and REVE's loader over every bucket), are untouched.
-
-licence writes each dataset's licence into the store, so a bucket carries its own terms wherever it is copied
-(corpus/HUGGINGFACE.md §4): every bucket group gets `licence` (the table's id, e.g. CC-BY-NC-SA-4.0), `licence_url` and
-`source` (the dataset's page on OpenNeuro or NEMAR); the root gets `licence: "other"`, `licences` (dataset -> licence)
-and `licence_file: "LICENSES.csv"`. The licences come from the corpus table (`dataset_id`, `licence`; a store id the
-table spells otherwise is read through TABLE_IDS: nm000289 -> icare). Like relabel it
-edits only zarr.json files, by rename, after planning everything: a dataset missing from the table, without a licence,
-or with a licence that has no known URL stops the run before anything is written; a second run changes nothing.
+The relabel and licence commands also work on existing releases.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import io
 import json
 import os
 import re
 import shutil
-from collections import Counter, defaultdict
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass, field
+from operator import index
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Mapping, Sequence
 
-HELD_OUT = {"nm000139", "ds004362", "nm000112", "nm000114", "nm000109", "nm000110", "nm000113"}
+import numpy as np
+
+from eegdash.const import LOCAL_DATASET_ID
+from eegdash_to_reve import PART_STORE, RECIPE, dataset_family, write_csv
+
+LINK_MODES = ("hard", "symlink", "copy")
+# The root attributes a store takes from its parts; the parts must agree on them.
+STORE_KEYS = ("format", "version", "sfreq", "window", "units", "band_pass_hz")
+BUCKET_FIELDS = ["bucket", "dataset", "shard", "n_samples", "n_sessions", "n_chans"]
+META = "zarr.json"
 # A store's dataset id -> the corpus tables' id where the two differ (corpus_tables.MANIFEST_ALIASES, kept equal by a
 # test): the v1 store records I-CARE as nm000289, the tables call it icare since 2026-10-30.
 TABLE_IDS = {"i-care": "icare", "nm000289": "icare"}
-WINDOW = 2000
-SFREQ = 200
+
+
+# --------------------------------------------------------------------- checks
+
+
+def _differ(a: Mapping[str, Any], b: Mapping[str, Any]) -> list[str]:
+    """Report changed or missing keys, including keys set to JSON null."""
+    missing = object()
+    return sorted(
+        k for k in a.keys() | b.keys() if a.get(k, missing) != b.get(k, missing)
+    )
+
+
+def bucket_problems(name: str, group: Any, window: int) -> list[str]:
+    """What is wrong with one bucket; empty when it agrees with its record of sessions.
+
+    Samples, session ids, stats, channels and positions must agree with the
+    ``sessions`` attribute: a part two workers wrote at once does not
+    (2026-09-19, an older layout).
+    """
+    try:
+        sessions, channels = group.attrs["sessions"], group.attrs["channels"]
+        data, positions, stats = group["data"], group["positions"], group["stats"]
+        session = group["session"]
+        if len(data.shape) != 3:
+            return [f"bucket {name}: data of shape {data.shape}"]
+        n, w, c = data.shape
+        counts = [index(x["n_samples"]) for x in sessions]
+        short = any(x["duration"] <= window for x in sessions)
+    except (KeyError, TypeError) as exc:
+        return [f"bucket {name}: unreadable ({exc!r})"]
+    out = []
+    if w != window or c != len(channels) or positions.shape != (c, 3):
+        out.append(
+            f"bucket {name}: data {data.shape} for {len(channels)} channels, "
+            f"positions {positions.shape}"
+        )
+    total = sum(counts)
+    valid_sessions = (
+        session.shape == (n,) and total == n and all(c >= 0 for c in counts)
+    )
+    if valid_sessions:
+        ends = np.cumsum(counts, dtype=np.int64)
+        step = min(session.chunks[0], 1_000_000)
+        for start in range(0, n, step):
+            stop = min(n, start + step)
+            expected = np.searchsorted(ends, np.arange(start, stop), side="right")
+            if not np.array_equal(session[start:stop], expected):
+                valid_sessions = False
+                break
+    if not valid_sessions:
+        out.append(
+            f"bucket {name}: {n} samples, {session.size} session ids, "
+            f"{total} per the record of sessions or incorrect session order"
+        )
+    if stats.shape != (len(sessions), 2, c):
+        out.append(f"bucket {name}: stats {stats.shape} for {len(sessions)} sessions")
+    if short:
+        out.append(f"bucket {name}: a session of {window} timesteps or fewer")
+    return out
+
+
+def _part_config(
+    parts: list[Path], sources: list[Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check that parts agree on the recipe and Zarr root attributes."""
+    recipe, attrs = None, {}
+    for part, src in zip(parts, sources, strict=True):
+        # Parts from the original release recorded only the signal settings.
+        other = src.attrs.get("recipe", RECIPE)
+        sidecar = part / "recipe.json"
+        if sidecar.is_file():
+            legacy = json.loads(sidecar.read_text())
+            if not isinstance(legacy, dict):
+                raise ValueError(
+                    f"part {part.name}: recipe.json must contain an object"
+                )
+            if "recipe" not in src.attrs:
+                other = legacy
+            elif isinstance(other, dict) and (diff := _differ(other, legacy)):
+                raise ValueError(
+                    f"part {part.name}: Zarr recipe and recipe.json disagree: {', '.join(diff)} differ"
+                )
+        if not isinstance(other, dict):
+            raise ValueError(f"part {part.name}: Zarr recipe must be an object")
+        settings = {k: src.attrs.get(k) for k in STORE_KEYS}
+        if recipe is None:
+            recipe, attrs = other, settings
+        if diff := _differ(recipe, other):
+            raise ValueError(
+                f"part {part.name} was converted with another recipe than "
+                f"{parts[0].name}: {', '.join(diff)} differ"
+            )
+        if diff := _differ(attrs, settings):
+            raise ValueError(
+                f"part {part.name} differs from {parts[0].name}: {', '.join(diff)}"
+            )
+    lacking = [k for k, v in attrs.items() if v is None]
+    if lacking:
+        raise ValueError(f"part {parts[0].name}: no {', '.join(lacking)} attribute")
+    signal = {k: recipe.get(k) for k in ("sfreq", "window", "units")}
+    signal["band_pass_hz"] = [recipe.get("l_freq"), recipe.get("h_freq")]
+    if diff := _differ(signal, {k: attrs[k] for k in signal}):
+        raise ValueError(
+            f"part {parts[0].name}: Zarr settings and recipe disagree: {', '.join(diff)} differ"
+        )
+    return recipe, attrs
+
+
+def _check_base(
+    base: Path, recipe: dict[str, Any], store_attrs: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The base's root attributes and bucket index, once it is known to take the parts.
+
+    A store written before the recipe was recorded (the published
+    ``eegdash-corpus-v0``) is compared on what it does record. Its arrays are
+    not read: each listed bucket must only be on disk.
+    """
+    meta = base / META
+    if not meta.is_file():
+        raise ValueError(f"{base}: not a Zarr v3 store (no {META})")
+    attrs = json.loads(meta.read_text()).get("attributes", {})
+    recorded = store_attrs
+    if "recipe" not in attrs:
+        recorded = {k: v for k, v in store_attrs.items() if k != "version"}
+    base_recipe = attrs.get("recipe", recipe)
+    if not isinstance(base_recipe, dict):
+        raise ValueError(f"base {base.name}: Zarr recipe must be an object")
+    diff = _differ(base_recipe, recipe) + _differ(
+        recorded, {k: attrs[k] for k in recorded if k in attrs}
+    )
+    if diff:
+        raise ValueError(
+            f"base {base.name} was not converted as the parts were: "
+            f"{', '.join(diff)} differ"
+        )
+    rows = [dict(r) for r in attrs.get("buckets") or []]
+    k = len(rows)
+    if [r.get("bucket") for r in rows] != list(range(k)) or attrs.get(
+        "n_buckets", k
+    ) != k:
+        raise ValueError(f"base {base.name}: its buckets are not numbered 0 to {k - 1}")
+    total = sum(int(r["n_samples"]) for r in rows)
+    if attrs.get("n_samples", total) != total:
+        raise ValueError(
+            f"base {base.name}: n_samples {attrs['n_samples']}, its buckets {total}"
+        )
+    missing = [
+        str(r["bucket"]) for r in rows if not (base / str(r["bucket"]) / META).is_file()
+    ]
+    if missing:
+        raise ValueError(
+            f"base {base.name}: {len(missing)} listed bucket(s) not on disk, "
+            f"first: {', '.join(missing[:5])}"
+        )
+    return attrs, rows
+
+
+def _check_datasets(
+    sources: list[Any],
+    recipe: dict[str, Any],
+    base_attrs: dict[str, Any],
+    base_rows: list[dict[str, Any]],
+) -> None:
+    """Refuse benchmark sources and duplicate dataset families."""
+    mine = {src.attrs.get("dataset") for src in sources}
+    if not all(isinstance(d, str) and d for d in mine):
+        raise ValueError("each part must declare its dataset")
+    held = set(base_attrs.get("datasets") or []) | {r.get("dataset") for r in base_rows}
+    held.discard(None)
+    held_out = {dataset_family(d) for d in recipe.get("refused") or ()}
+    refused = sorted(d for d in mine | held if dataset_family(d) in held_out)
+    if refused:
+        raise ValueError(
+            f"benchmark source(s) of recipe {recipe.get('name')!r}, never "
+            f"pretrained on: {refused}"
+        )
+    aliases = sorted(
+        d for d in mine if (family := dataset_family(d)) != d and family in mine
+    )
+    if aliases:
+        raise ValueError(f"parts contain two archive copies of: {aliases}")
+    held_families = {dataset_family(d) for d in held}
+    twice = sorted(d for d in mine if dataset_family(d) in held_families)
+    if twice:
+        raise ValueError(
+            f"dataset(s) already in the base: {twice}; a dataset is never stored twice"
+        )
+
+
+# -------------------------------------------------------------------- writing
+
+
+def _place_bucket(src: Path, dst: Path, link: str) -> None:
+    """Copy metadata and link or copy chunks without changing the source."""
+    for dirpath, _, files in os.walk(src):
+        folder = Path(dirpath)
+        target = dst / folder.relative_to(src)
+        target.mkdir(parents=True, exist_ok=True)
+        for name in sorted(files):
+            source, dest = folder / name, target / name
+            if name == META:  # metadata is updated in the new store
+                shutil.copyfile(source, dest)
+            elif link == "copy":
+                shutil.copy2(source, dest)
+            elif link == "symlink":
+                dest.symlink_to(source.resolve())
+            else:
+                try:
+                    os.link(source, dest)
+                except OSError as exc:
+                    if exc.errno not in (
+                        errno.EXDEV,
+                        errno.ENOTSUP,
+                        errno.ENOSYS,
+                        errno.EPERM,
+                    ):
+                        raise
+                    raise ValueError(
+                        f"hard links are not possible from {folder} to {target} "
+                        f"({exc.strerror or exc}): pass link='symlink' or link='copy'"
+                    ) from exc
+
+
+def _manifest_fields(paths: Sequence[Path]) -> list[str]:
+    fields: dict[str, None] = {}
+    for path in paths:
+        with path.open(newline="") as file:
+            fields.update(dict.fromkeys(csv.DictReader(file).fieldnames or []))
+    return list(fields) or ["dataset_id", "file"]
+
+
+# --------------------------------------------------------------------- report
+
+
+@dataclass
+class MergeReport:
+    """The result of :func:`merge_parts`."""
+
+    store: Path
+    name: str
+    n_buckets: int = 0
+    n_samples: int = 0
+    n_base_buckets: int = 0
+    datasets: list[str] = field(default_factory=list)
+    new_datasets: list[str] = field(default_factory=list)
+    link: str = "hard"
+    seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "store": str(self.store),
+            "seconds": round(self.seconds, 1),
+        }
+
+
+# ---------------------------------------------------------------------- merge
+
+
+def merge_parts(
+    parts: Sequence[str | Path],
+    out: str | Path,
+    name: str,
+    *,
+    base: str | Path | None = None,
+    link: str = "hard",
+) -> MergeReport:
+    """Publish ordered parts in ``<out>/<name>/`` with the Zarr store and both CSVs.
+
+    The store is ``<name>.zarr`` inside the release directory. Parts need
+    ``_DONE``, ``manifest_part.csv``, and ``samples.zarr``. A read-only
+    *base* keeps its bucket numbers, manifest rows and licences. Refuse
+    incompatible recipes, benchmark sources, duplicate datasets and
+    overlapping input and output paths.
+
+    *link* is ``hard``, ``symlink`` or ``copy``. Choose a new name for each release.
+    """
+    import zarr  # noqa: PLC0415 (optional dependency)
+
+    t0 = time.monotonic()
+    if link not in LINK_MODES:
+        raise ValueError(f"link must be one of {LINK_MODES}, got {link!r}")
+    if not name or Path(name).name != name or name in (".", ".."):
+        raise ValueError(f"a store's name is a plain file name, got {name!r}")
+    parts = [Path(p) for p in parts]
+    if not parts:
+        raise ValueError("a merge needs at least one part")
+    roots = {p.resolve(): p for p in parts}
+    if len(roots) != len(parts):
+        raise ValueError("a merge needs distinct part directories")
+    missing = [p.name for p in parts if not (p / "_DONE").exists()]
+    if missing:
+        raise ValueError(
+            f"{len(missing)} part(s) without _DONE, convert them first: "
+            f"{', '.join(missing[:5])}"
+        )
+    for part in parts:
+        lacking = [
+            f for f in ("manifest_part.csv", PART_STORE) if not (part / f).exists()
+        ]
+        if lacking:
+            raise ValueError(
+                f"part {part}: no {', '.join(lacking)} (not a finished part)"
+            )
+    out = Path(out)
+    target = out / name
+    base = None if base is None else Path(base)
+    if base is not None:
+        roots[base.resolve()] = base
+    mine = target.resolve()
+    for held, source in roots.items():
+        if mine.is_relative_to(held) or held.is_relative_to(mine):
+            raise ValueError(
+                f"the release {target} and input {source} must lie outside each other"
+            )
+    if target.exists() or target.is_symlink():
+        raise ValueError(f"{target} exists: choose a new release name")
+
+    sources = [zarr.open_group(p / PART_STORE, mode="r") for p in parts]
+    recipe, store_attrs = _part_config(parts, sources)
+    window = int(store_attrs["window"])
+    base_attrs, base_rows = (
+        ({}, []) if base is None else _check_base(base, recipe, store_attrs)
+    )
+    _check_datasets(sources, recipe, base_attrs, base_rows)
+    base_manifest = base.with_name(f"{base.stem}-manifest.csv") if base else None
+    if base_manifest is not None and not base_manifest.is_file():
+        raise ValueError(f"missing base session manifest: {base_manifest}")
+
+    out.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out, prefix=".merge-") as staging:
+        release = Path(staging) / name
+        release.mkdir()
+        partial = release / f"{name}.zarr"
+        store = zarr.open_group(partial, mode="w")
+        for row in base_rows:
+            key = str(row["bucket"])
+            _place_bucket(base / key, partial / key, link)
+            shape = (int(row["n_samples"]), window, int(row["n_chans"]))
+            if store[key]["data"].shape != shape:
+                raise ValueError(
+                    f"base bucket {key}: data {store[key]['data'].shape}, index {shape}"
+                )
+        rows = list(base_rows)
+        manifests = [part / "manifest_part.csv" for part in parts]
+        fields = _manifest_fields([base_manifest, *manifests] if base_manifest else manifests)
+        with (release / f"{name}-manifest.csv").open("w", newline="") as file:
+            manifest = csv.DictWriter(file, fields)
+            manifest.writeheader()
+            if base_manifest:
+                with base_manifest.open(newline="") as input_file:
+                    manifest.writerows(csv.DictReader(input_file))
+            for part, src in zip(parts, sources, strict=True):
+                dataset = src.attrs["dataset"]
+                remap = {}
+                for key in sorted(src.group_keys(), key=int):
+                    number = len(rows)
+                    _place_bucket(part / PART_STORE / key, partial / str(number), link)
+                    g = store[str(number)]
+                    if problems := bucket_problems(key, g, window):
+                        raise ValueError(f"damaged part {part.name}: {'; '.join(problems)}")
+                    if g.attrs.get("dataset") != dataset:
+                        raise ValueError(
+                            f"part {part.name}: bucket {key} belongs to another dataset"
+                        )
+                    n_samples, _, n_chans = g["data"].shape
+                    rows.append(
+                        dict(
+                            bucket=number,
+                            dataset=dataset,
+                            shard=part.name,
+                            n_samples=n_samples,
+                            n_sessions=len(g.attrs["sessions"]),
+                            n_chans=n_chans,
+                        )
+                    )
+                    g.attrs.update(bucket=number, source_shard=part.name)
+                    remap[int(key)] = number
+                with (part / "manifest_part.csv").open(newline="") as input_file:
+                    for row in csv.DictReader(input_file):
+                        old = int(row["big_recording_index"])
+                        if old not in remap:
+                            raise ValueError(
+                                f"{part.name}: manifest_part.csv names a bucket {old} it lacks"
+                            )
+                        row["big_recording_index"] = remap[old]
+                        manifest.writerow(row)
+
+        new_datasets = sorted({r["dataset"] for r in rows[len(base_rows) :]})
+        datasets = sorted(
+            set(base_attrs.get("datasets") or []) | {r["dataset"] for r in rows}
+        )
+        attrs: dict[str, Any] = {
+            **store_attrs,
+            "recipe": recipe,
+            "datasets": datasets,
+            "n_buckets": len(rows),
+            "n_samples": sum(int(r["n_samples"]) for r in rows),
+            "buckets": rows,
+            "local_datasets": [d for d in datasets if LOCAL_DATASET_ID.fullmatch(d)],
+        }
+        if base is not None:
+            attrs["base"] = {
+                "name": base.name.removesuffix(".zarr"),
+                "n_buckets": len(base_rows),
+                "n_samples": base_attrs.get(
+                    "n_samples", sum(int(r["n_samples"]) for r in base_rows)
+                ),
+            }
+            attrs.update(
+                {
+                    k: base_attrs[k]
+                    for k in ("licence", "licences", "licence_file")
+                    if k in base_attrs
+                }
+            )
+        store.attrs.update(attrs)
+        write_csv(
+            release / f"{name}-buckets.csv",
+            rows,
+            list(dict.fromkeys([*BUCKET_FIELDS, *(k for r in rows for k in r)])),
+        )
+        release.rename(target)
+    return MergeReport(
+        store=target / partial.name,
+        name=name,
+        n_buckets=len(rows),
+        n_samples=attrs["n_samples"],
+        n_base_buckets=len(base_rows),
+        datasets=datasets,
+        new_datasets=new_datasets,
+        link=link,
+        seconds=time.monotonic() - t0,
+    )
+
+
+def zarr_problems(store: Path) -> list[str]:
+    """Validate a published store for check_layout.py."""
+    import zarr
+
+    root = zarr.open_group(store, mode="r")
+    return [
+        problem
+        for name, group in root.groups()
+        for problem in bucket_problems(name, group, root.attrs["window"])
+    ]
 
 
 def read_csv(p: Path, delimiter=",") -> list[dict]:
@@ -74,291 +501,9 @@ def read_csv(p: Path, delimiter=",") -> list[dict]:
         return list(csv.DictReader(f, delimiter=delimiter))
 
 
-def write_csv(p: Path, rows: list[dict], fields: list[str] | None = None) -> None:
-    """Columns = the union over the rows, in order of first appearance, blanks where a row lacks one: parts converted
-    before a column existed (n_positions_aligned, 2026-10-18) merge with parts converted after it."""
-    if not fields:
-        fields = list(dict.fromkeys(k for r in rows for k in r)) or ["empty"]
-    with open(p, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields, restval="")
-        w.writeheader()
-        w.writerows(rows)
-
-
-def part_problems(part: Path) -> list[str]:
-    """File sizes of a finished part vs its CSVs. A mismatch means two workers wrote the same part
-    concurrently (2026-09-19: ds005511_000 came out 1.9x oversized after a lock-takeover race)."""
-    big = read_csv(part / "csv_recordings" / "df_big.csv")
-    stats = {int(s["big_recording_index"]): s for s in read_csv(part / "csv_recordings" / "df_stats_tmp.csv")}
-    out = []
-    for b in big:
-        i, T, C = int(b["big_recording_index"]), int(b["duration"]), int(b["n_chans"])
-        rec = (part / "recordings" / f"recording_-_eeg_-_{i}.npy").stat().st_size
-        st = (part / "stats" / f"recording_-_stats_-_{i}.npy").stat().st_size
-        exp_rec, exp_st = T * C * 4, int(stats[i]["n_sessions"]) * 2 * C * 4
-        if rec != exp_rec or st != exp_st:
-            out.append(f"big recording {i}: file {rec / exp_rec:.2f}x the CSV size, stats {st / exp_st:.2f}x")
-    return out
-
-
-def link(src: Path, dst: Path) -> None:
-    if dst.exists():
-        dst.unlink()
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
-
-
-PART_STORE = "samples.zarr"                            # the store inside each part folder; see eegdash_to_reve.py
-
-
-def is_zarr_part(part: Path) -> bool:
-    return (part / PART_STORE).is_dir()
-
-
-def zarr_problems(store: Path) -> list[str]:
-    """A Zarr part is consistent when, for every bucket, samples, session ids, stats, channels and positions agree
-    with the per-session record in its attrs. Same purpose as part_problems: catch a part two workers wrote at once."""
-    import zarr
-
-    out = []
-    root = zarr.open_group(store, mode="r")
-    for name, g in sorted(root.groups(), key=lambda kv: int(kv[0])):
-        sessions, channels = g.attrs["sessions"], g.attrs["channels"]
-        n, w, c = g["data"].shape
-        session = g["session"][:]
-        expected = [s for s, x in enumerate(sessions) for _ in range(x["n_samples"])]
-        if w != WINDOW or c != len(channels) or g["positions"].shape != (c, 3):
-            out.append(f"bucket {name}: data {g['data'].shape} vs {len(channels)} channels, positions {g['positions'].shape}")
-        if n != len(session) or session.tolist() != expected:
-            out.append(f"bucket {name}: {n} samples, {len(session)} session ids, {len(expected)} per the session record")
-        if g["stats"].shape != (len(sessions), 2, c):
-            out.append(f"bucket {name}: stats {g['stats'].shape} for {len(sessions)} sessions")
-        if any(x["duration"] <= WINDOW for x in sessions):
-            out.append(f"bucket {name}: a session of <= {WINDOW} timesteps")
-    return out
-
-
-def link_tree(src: Path, dst: Path) -> None:
-    """Hard-link a Zarr group's chunk files; copy its small zarr.json metadata files, so attributes can be edited in
-    the merged store without reaching back into the shard it came from."""
-    for dirpath, _, files in os.walk(src):
-        target = dst / Path(dirpath).relative_to(src)
-        target.mkdir(parents=True, exist_ok=True)
-        for f in files:
-            (shutil.copy2 if f == "zarr.json" else link)(Path(dirpath) / f, target / f)
-
-
-def merge_zarr(parts: list[Path], out: Path, incomplete: list[str], name: str, results: Path | None = None) -> dict:
-    """One corpus store, <out>/<name>.zarr: every bucket of every shard, renumbered 0..k-1 in shard order; the side
-    files beside it and, given `results`, copied there too."""
-    import zarr
-
-    damaged = {p.name: zarr_problems(p / PART_STORE) for p in parts}
-    damaged = {k: v for k, v in damaged.items() if v}
-    if damaged:
-        for shard, msgs in damaged.items():
-            for m in msgs:
-                print(f"DAMAGED {shard}: {m}")
-        raise SystemExit(f"{len(damaged)} damaged part(s) - delete them so a worker redoes them: {' '.join(damaged)}")
-
-    store = out / f"{name}.zarr"
-    if store.exists():
-        shutil.rmtree(store)
-    out.mkdir(parents=True, exist_ok=True)
-    corpus = zarr.open_group(store, mode="w")
-    index, corr, manifest, summaries = [], [], [], {}
-    nxt = 0
-    for part in parts:
-        src = zarr.open_group(part / PART_STORE, mode="r")
-        attrs = dict(src.attrs)
-        pm = read_csv(part / "manifest_part.csv") if (part / "manifest_part.csv").stat().st_size > 20 else []
-        remap = {}
-        for key, g in sorted(src.groups(), key=lambda kv: int(kv[0])):
-            remap[int(key)] = nxt
-            link_tree(part / PART_STORE / key, store / str(nxt))
-            index.append(dict(bucket=nxt, dataset=g.attrs["dataset"], shard=part.name, n_samples=g["data"].shape[0],
-                              n_sessions=len(g.attrs["sessions"]), n_chans=g["data"].shape[2]))
-            corr += [dict(dataset=g.attrs["dataset"], duration=s["duration"], file=s["file"]) for s in g.attrs["sessions"]]
-            nxt += 1
-        for r in pm:
-            r["big_recording_index"] = remap[int(r["big_recording_index"])]
-        manifest += pm
-        summaries[part.name] = json.loads((part / "summary.json").read_text())
-
-    datasets = {r["dataset"] for r in index}
-    bad = datasets & HELD_OUT
-    if bad:
-        shutil.rmtree(store)
-        raise SystemExit(f"held-out dataset(s) present in the merged layout: {sorted(bad)} - discard this run")
-
-    corpus = zarr.open_group(store, mode="r+")
-    for row in index:                                  # provenance lives with the data, not only in a side file
-        corpus[str(row["bucket"])].attrs.update(bucket=row["bucket"], source_shard=row["shard"])
-    corpus.attrs.update({k: attrs[k] for k in ("format", "version", "sfreq", "window", "units", "band_pass_hz")},
-                        datasets=sorted(datasets), n_buckets=nxt, n_samples=sum(r["n_samples"] for r in index),
-                        buckets=index)
-    side = out / name                                  # <name>-buckets.csv, <name>-manifest.csv, ...
-    write_csv(Path(f"{side}-buckets.csv"), index)
-    write_csv(Path(f"{side}-manifest.csv"), manifest)
-
-    verify_zarr(store, index)
-    report = build_report(index, corr, summaries, incomplete)
-    report += f"\nZarr corpus: {nxt} buckets, {sum(r['n_samples'] for r in index):,} training samples of {WINDOW} timesteps.\n"
-    Path(f"{side}-CONVERSION_REPORT.md").write_text(report)
-    print(report)
-    if results is not None:                            # copies, never links: $OUTROOT must not alias the store's files
-        results.mkdir(parents=True, exist_ok=True)
-        for f in side_files(store).values():
-            shutil.copy2(f, results / f.name)
-        print(f"side files copied to {results}")
-    return dict(format="zarr", big_recordings=nxt, sessions=len(corr), samples=sum(r["n_samples"] for r in index),
-                hours=round(sum(int(r["duration"]) for r in corr) / SFREQ / 3600, 1), datasets=sorted(datasets),
-                incomplete=incomplete)
-
-
-def verify_zarr(store: Path, index: list[dict]) -> None:
-    """The merged store re-opens, holds exactly the indexed buckets, and every bucket passes the part checks."""
-    import zarr
-
-    root = zarr.open_group(store, mode="r")
-    names = sorted(int(k) for k, _ in root.groups())
-    assert names == list(range(len(index))), f"buckets {names[:5]}... do not match the index of {len(index)}"
-    for row in index:
-        g = root[str(row["bucket"])]
-        assert g["data"].shape == (row["n_samples"], WINDOW, row["n_chans"]), f"bucket {row['bucket']}: shape changed"
-        assert g["session"].shape[0] == row["n_samples"] and g["stats"].shape[0] == row["n_sessions"]
-    problems = zarr_problems(store)
-    assert not problems, problems
-    print(f"verify OK: {len(index)} buckets, {sum(r['n_samples'] for r in index):,} samples")
-
-
-def list_parts(parts_dir: Path, shards_tsv: Path | None) -> list[Path]:
-    if shards_tsv:
-        return [parts_dir / r["shard_id"] for r in read_csv(shards_tsv, delimiter="\t")]
-    return sorted(p for p in parts_dir.iterdir() if p.is_dir())
-
-
-def merge(parts_dir: Path, out: Path, shards_tsv: Path | None = None, allow_missing: bool = False,
-          name: str | None = None, results: Path | None = None) -> dict:
-    parts = list_parts(parts_dir, shards_tsv)
-    incomplete = [p.name for p in parts if not (p / "_DONE").exists()]
-    if incomplete and not allow_missing:
-        raise SystemExit(f"{len(incomplete)} part(s) without _DONE (rerun their array tasks): {incomplete[:10]}")
-    parts = [p for p in parts if (p / "_DONE").exists()]
-    kinds = {is_zarr_part(p) for p in parts}
-    if len(kinds) > 1:
-        raise SystemExit("parts mix the memmap and Zarr formats; convert them all with the same --format")
-    if kinds == {True}:
-        if shards_tsv is None:  # parts_zarr/ holds the parts of every corpus version; a default merge would mix them
-            raise SystemExit("a Zarr corpus is defined by its shard list: pass --shards (eegdash-corpus-v0: the 66 "
-                             "datasets' shards; eegdash-corpus-v1: the same plus the datasets v1 adds)")
-        if not name:            # a store is published and trained on by its name; no default could be right
-            raise SystemExit("a Zarr store must be named: pass --name (e.g. eegdash-corpus-v0, eegdash-corpus-v1)")
-        return merge_zarr(parts, out, incomplete, name, results)
-    if results is not None:
-        raise SystemExit("--results copies a Zarr store's side files; a memmap merge writes its own into --out")
-    damaged = [p.name for p in parts if part_problems(p)]
-    if damaged:
-        for p in parts:
-            for msg in part_problems(p):
-                print(f"DAMAGED {p.name}: {msg}")
-        raise SystemExit(f"{len(damaged)} damaged part(s) - delete them so a worker redoes them: {' '.join(damaged)}")
-
-    for d in ("recordings", "positions", "stats", "csv_recordings"):
-        (out / d).mkdir(parents=True, exist_ok=True)
-    big, corr, stats, manifest, summaries = [], [], [], [], {}
-    nxt = 0
-    for part in parts:
-        csvd = part / "csv_recordings"
-        pb, pc, ps = read_csv(csvd / "df_big.csv"), read_csv(csvd / "df_corrected.csv"), read_csv(csvd / "df_stats_tmp.csv")
-        pm = read_csv(part / "manifest_part.csv") if (part / "manifest_part.csv").stat().st_size > 20 else []
-        remap = {}
-        for r in pb:
-            old = int(r["big_recording_index"])
-            remap[old] = nxt
-            for sub, pat in (("recordings", "recording_-_eeg_-_{}.npy"), ("positions", "recording_-_positions_-_{}.npy"),
-                             ("stats", "recording_-_stats_-_{}.npy")):
-                link(part / sub / pat.format(old), out / sub / pat.format(nxt))
-            r["big_recording_index"] = nxt
-            nxt += 1
-        for rows in (pc, ps, pm):
-            for r in rows:
-                r["big_recording_index"] = remap[int(r["big_recording_index"])]
-        big += pb
-        corr += pc
-        stats += ps
-        manifest += pm
-        summaries[part.name] = json.loads((part / "summary.json").read_text())
-
-    datasets = {r["dataset"] for r in corr} | {r["config"] for r in big}
-    bad = datasets & HELD_OUT
-    if bad:
-        raise SystemExit(f"held-out dataset(s) present in the merged layout: {sorted(bad)} - discard this run")
-
-    csvd = out / "csv_recordings"
-    write_csv(csvd / "df_big.csv", big, ["big_recording_index", "duration", "n_chans", "chans_names", "config"])
-    write_csv(csvd / "df_corrected.csv", corr)
-    write_csv(csvd / "df_stats_tmp.csv", stats, ["big_recording_index", "n_sessions", "n_chans"])
-    shutil.copy(csvd / "df_stats_tmp.csv", csvd / "df_stats.csv")
-    write_csv(out / "manifest.csv", manifest)
-
-    verify(out, big, corr, stats)
-    report = build_report(big, corr, summaries, incomplete)
-    (out / "CONVERSION_REPORT.md").write_text(report)
-    print(report)
-    return dict(big_recordings=nxt, sessions=len(corr), hours=round(sum(int(b["duration"]) for b in big) / SFREQ / 3600, 1),
-                datasets=sorted(datasets), incomplete=incomplete)
-
-
-def verify(out: Path, big, corr, stats) -> None:
-    by_idx = {int(s["big_recording_index"]): s for s in stats}
-    for b in big:
-        i, T, C = int(b["big_recording_index"]), int(b["duration"]), int(b["n_chans"])
-        rec = (out / "recordings" / f"recording_-_eeg_-_{i}.npy").stat().st_size
-        assert rec == T * C * 4, f"big recording {i}: {rec} bytes != {T}*{C}*4"
-        st = (out / "stats" / f"recording_-_stats_-_{i}.npy").stat().st_size
-        assert st == int(by_idx[i]["n_sessions"]) * 2 * C * 4, f"big recording {i}: stats size mismatch"
-        assert (out / "positions" / f"recording_-_positions_-_{i}.npy").exists()
-    sess_per_big = Counter(int(r["big_recording_index"]) for r in corr)
-    for i, s in by_idx.items():
-        assert sess_per_big[i] == int(s["n_sessions"]), f"big recording {i}: {sess_per_big[i]} sessions vs stats {s['n_sessions']}"
-    for r in corr:
-        assert int(r["duration"]) > WINDOW, f"session {r['file']} duration {r['duration']} <= {WINDOW}"
-    print(f"verify OK: {len(big)} big recordings, {len(corr)} sessions")
-
-
-def build_report(big, corr, summaries, incomplete) -> str:
-    hours = defaultdict(float)
-    sessions = Counter()
-    for r in corr:
-        hours[r["dataset"]] += int(r["duration"]) / SFREQ / 3600
-        sessions[r["dataset"]] += 1
-    skipped = Counter()
-    dropped = Counter()
-    for s in summaries.values():
-        skipped.update(s.get("skipped_by_reason", {}))
-        dropped.update(s.get("channels_dropped_no_position", {}))
-    lines = ["# Conversion report", "",
-             f"{len(big)} big recordings, {len(corr)} sessions, **{sum(hours.values()):.1f} h** of 200 Hz EEG from "
-             f"{len(hours)} datasets, {len(summaries)} shards.", ""]
-    if incomplete:
-        lines += [f"**{len(incomplete)} shard(s) not merged (no _DONE):** {' '.join(incomplete)}", ""]
-    lines += ["| dataset | sessions | hours |", "|---|---:|---:|"]
-    lines += [f"| {d} | {sessions[d]} | {hours[d]:.1f} |" for d in sorted(hours, key=lambda d: -hours[d])]
-    lines += ["", "Skipped recordings by reason: " + (", ".join(f"{k} {v}" for k, v in skipped.most_common()) or "none"), "",
-              "Channels dropped for lacking a position (top 20): " +
-              (", ".join(f"{k} {v}" for k, v in dropped.most_common(20)) or "none"), ""]
-    return "\n".join(lines)
-
-
-
-# ---------------------------------------------------------------- relabel
-
 def side_files(store: Path) -> dict[str, Path]:
     """The files merge_zarr writes beside <out>/<name>.zarr."""
-    side = store.parent / store.name.removesuffix(".zarr")
+    side = store.with_suffix("")
     return {k: Path(f"{side}-{k}") for k in ("buckets.csv", "manifest.csv", "CONVERSION_REPORT.md")}
 
 
@@ -626,15 +771,13 @@ def main(argv: list[str] | None = None) -> None:
         argv.insert(0, "merge")                        # the documented merge lines carry no subcommand
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    m = sub.add_parser("merge", help="merge finished parts into one layout or Zarr store (the default)")
-    m.add_argument("--parts", required=True)
-    m.add_argument("--out", required=True)
-    m.add_argument("--shards", default=None, help="shards.tsv; fixes the part order (default: sorted dirs)")
-    m.add_argument("--allow-missing", action="store_true")
-    m.add_argument("--name", default=None,
-                   help="Zarr parts only, required there: corpus name -> <out>/<name>.zarr, e.g. eegdash-corpus-v1")
-    m.add_argument("--results", default=None,
-                   help="Zarr parts only: also copy the three side files here, e.g. $OUTROOT/conversion/zarr")
+    m = sub.add_parser("merge", help="publish the ordered Zarr parts in a new release directory")
+    m.add_argument("--parts", type=Path, required=True, help="root directory of converted parts")
+    m.add_argument("--shards", type=Path, required=True, help="ordered shard list TSV")
+    m.add_argument("--out", type=Path, required=True, help="parent directory of the new release")
+    m.add_argument("--name", required=True)
+    m.add_argument("--base", type=Path, help="Zarr store of an existing release")
+    m.add_argument("--link", choices=LINK_MODES, default="hard")
     r = sub.add_parser("relabel", help="rename a dataset id in a merged Zarr store and its side files")
     r.add_argument("--store", required=True, help="<out>/<name>.zarr; the side files beside it are found from the name")
     r.add_argument("--from", dest="old", required=True, help="the id the store records, e.g. i-care")
@@ -656,9 +799,16 @@ def main(argv: list[str] | None = None) -> None:
         relabel(Path(a.store), a.old, a.new, a.dry_run, Path(a.parts) if a.parts else None,
                 [Path(p) for p in a.plans], a.side_only)
         return
-    info = merge(Path(a.parts), Path(a.out), Path(a.shards) if a.shards else None, a.allow_missing, a.name,
-                 Path(a.results) if a.results else None)
-    print(json.dumps(info, indent=1))
+    names = [row["shard_id"] for row in read_csv(a.shards, delimiter="\t")]
+    if any(Path(name).name != name or name in ("", ".", "..") for name in names):
+        m.error("shard IDs must be plain directory names")
+    parts = [a.parts / name for name in names]
+    try:
+        report = merge_parts(parts, a.out, a.name, base=a.base, link=a.link)
+    except ValueError as err:
+        m.error(str(err))
+    print(json.dumps(report.to_dict(), indent=1))
+
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
-HELD_OUT = {"nm000139", "ds004362", "nm000112", "nm000114", "nm000109", "nm000110", "nm000113"}
+from eegdash_to_reve import HELD_OUT, PRIMARY_EXT, dataset_family
 DEFAULT_HOURS = 0.25  # per record when neither the sidecar nor the header gives a duration
 ENTITY = re.compile(r"(?:^|_)(sub|ses|run|task|acq)-([^_.]+)")
 
@@ -55,9 +55,6 @@ def header_duration(path: Path) -> tuple[float | None, float | None, int | None]
         return float(raw.info["sfreq"]), raw.n_times / raw.info["sfreq"] / 3600, n_eeg
     except Exception:
         return None, None, None
-
-
-PRIMARY_EXT = (".set", ".vhdr", ".edf", ".bdf", ".fif", ".gdf", ".cnt", ".mff")  # .eeg/.fdt/.vmrk are companions
 
 
 def find_sidecar(data: Path, root: Path) -> dict:
@@ -89,7 +86,7 @@ def scan_dataset(cache_dir: Path, dsid: str, threads: int = 16) -> list[dict]:
     threaded sidecar reads: on Lustre each small-file open waits on the metadata server, and I-CARE's 36,123
     recordings took over 30 min read serially with one walk per extension (2026-09-24)."""
     root = cache_dir / dsid
-    files = sorted(p for p in root.glob("sub-*/**/eeg/*_eeg.*") if p.suffix in PRIMARY_EXT)
+    files = sorted(p for p in root.glob("sub-*/**/eeg/*_eeg.*") if p.suffix in (*PRIMARY_EXT, ".mff"))
     with ThreadPoolExecutor(threads) as pool:
         return list(pool.map(lambda data: scan_record(data, root, dsid), files))
 
@@ -159,7 +156,7 @@ def main():
 
     offline = [i for p in a.offline_ids for i in read_ids(p)]
     online = [i for p in a.online_ids for i in read_ids(p)]
-    bad = (set(offline) | set(online)) & HELD_OUT
+    bad = {d for d in offline + online if dataset_family(d) in HELD_OUT}
     if bad:
         raise SystemExit(f"held-out dataset(s) in the id lists: {sorted(bad)}")
     present = [d for d in offline if (Path(a.cache_dir) / d).exists()]

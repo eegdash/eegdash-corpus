@@ -162,7 +162,9 @@ def file_coords(bank, names=KNOWN):
 
 
 def test_dataset_positions_place_an_electrode_the_bank_lacks(bank1005, tmp_path):
-    from eegdash_to_reve import GroupWriter, Prepared, preprocess_recording
+    import zarr
+
+    from eegdash_to_reve import Prepared, ZarrGroupWriter, preprocess_recording
 
     write_electrodes(tmp_path / "e.tsv", file_coords(bank1005))
     raw = raw_with(KNOWN + ["CB1", "EXG3", "EOG1"], ["eeg"] * 14 + ["eog"])
@@ -173,12 +175,13 @@ def test_dataset_positions_place_an_electrode_the_bank_lacks(bank1005, tmp_path)
     assert np.linalg.norm(pos["CB1"] - CB1_TRUE) < 1e-3
     assert all(np.array_equal(pos[n], bank1005.xyz[bank1005.exact[n]]) for n in KNOWN)   # bank names keep the bank's
 
-    w = GroupWriter(tmp_path / "out", "dsTEST", bank1005)
+    w = ZarrGroupWriter(tmp_path / "out", "dsTEST", bank1005)
     w.append(res, "sub-01/r1", dict(subject="01", session="", run="1", task="x"))
     w.finalize({})
     man = list(__import__("csv").DictReader(open(tmp_path / "out/manifest_part.csv")))
     assert man[0]["n_positions_aligned"] == "1" and man[0]["n_dropped_no_position"] == "1"
-    assert np.array_equal(np.load(tmp_path / "out/positions/recording_-_positions_-_0.npy"), res.positions)
+    group = zarr.open_group(tmp_path / "out/samples.zarr", mode="r")["0"]
+    np.testing.assert_array_equal(group["positions"][:], res.positions)
 
 
 def test_a_file_that_does_not_fit_is_not_used(bank1005, tmp_path):
