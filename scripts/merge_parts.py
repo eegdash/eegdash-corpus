@@ -37,7 +37,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from eegdash.const import LOCAL_DATASET_ID
-from eegdash_to_reve import PART_STORE, RECIPE, dataset_family, write_csv
+from eegdash_to_reve import HELD_OUT, PART_STORE, RECIPE, dataset_family, write_csv
 
 LINK_MODES = ("hard", "symlink", "copy")
 # The root attributes a store takes from its parts; the parts must agree on them.
@@ -217,7 +217,7 @@ def _check_datasets(
         raise ValueError("each part must declare its dataset")
     held = set(base_attrs.get("datasets") or []) | {r.get("dataset") for r in base_rows}
     held.discard(None)
-    held_out = {dataset_family(d) for d in recipe.get("refused") or ()}
+    held_out = HELD_OUT | {dataset_family(d) for d in recipe.get("refused") or ()}
     refused = sorted(d for d in mine | held if dataset_family(d) in held_out)
     if refused:
         raise ValueError(
@@ -277,6 +277,29 @@ def _manifest_fields(paths: Sequence[Path]) -> list[str]:
         with path.open(newline="") as file:
             fields.update(dict.fromkeys(csv.DictReader(file).fieldnames or []))
     return list(fields) or ["dataset_id", "file"]
+
+
+def _write_manifest_rows(source: Path, buckets: Mapping[int, dict], writer: csv.DictWriter) -> None:
+    """Stream remapped rows and require exactly one row per indexed session."""
+    seen = {key: bytearray(int(bucket["n_sessions"])) for key, bucket in buckets.items()}
+    with source.open(newline="") as file:
+        for row in csv.DictReader(file):
+            try:
+                key, session = (int(row[field]) for field in ("big_recording_index", "session_index"))
+            except (KeyError, TypeError, ValueError) as err:
+                raise ValueError(f"{source}: invalid bucket or session index") from err
+            if key not in buckets:
+                raise ValueError(f"{source}: names a bucket {key} it lacks")
+            bucket, sessions = buckets[key], seen[key]
+            if row.get("dataset_id") != bucket["dataset"] or not 0 <= session < len(sessions):
+                raise ValueError(f"{source}: wrong dataset or session for bucket {key}")
+            if sessions[session]:
+                raise ValueError(f"{source}: duplicate session {session} in bucket {key}")
+            sessions[session] = 1
+            row["big_recording_index"] = bucket["bucket"]
+            writer.writerow(row)
+    if any(0 in sessions for sessions in seen.values()):
+        raise ValueError(f"{source}: missing session rows")
 
 
 # --------------------------------------------------------------------- report
@@ -398,8 +421,7 @@ def merge_parts(
             manifest = csv.DictWriter(file, fields)
             manifest.writeheader()
             if base_manifest:
-                with base_manifest.open(newline="") as input_file:
-                    manifest.writerows(csv.DictReader(input_file))
+                _write_manifest_rows(base_manifest, {r["bucket"]: r for r in base_rows}, manifest)
             for part, src in zip(parts, sources, strict=True):
                 dataset = src.attrs["dataset"]
                 remap = {}
@@ -425,16 +447,8 @@ def merge_parts(
                         )
                     )
                     g.attrs.update(bucket=number, source_shard=part.name)
-                    remap[int(key)] = number
-                with (part / "manifest_part.csv").open(newline="") as input_file:
-                    for row in csv.DictReader(input_file):
-                        old = int(row["big_recording_index"])
-                        if old not in remap:
-                            raise ValueError(
-                                f"{part.name}: manifest_part.csv names a bucket {old} it lacks"
-                            )
-                        row["big_recording_index"] = remap[old]
-                        manifest.writerow(row)
+                    remap[int(key)] = rows[-1]
+                _write_manifest_rows(part / "manifest_part.csv", remap, manifest)
 
         new_datasets = sorted({r["dataset"] for r in rows[len(base_rows) :]})
         datasets = sorted(

@@ -205,12 +205,22 @@ def test_extension_requires_the_base_session_manifest(tmp_path, two_parts):
     assert not (out / "next").exists()
 
 
-def test_invalid_manifest_leaves_no_partial_release(tmp_path, two_parts):
+@pytest.mark.parametrize(
+    "damage, message",
+    [("bucket", "names a bucket 999"), ("missing", "missing session rows"), ("duplicate", "duplicate session")],
+)
+def test_invalid_manifest_leaves_no_partial_release(tmp_path, two_parts, damage, message):
     part = two_parts / "dsB_000/manifest_part.csv"
     manifest = rows(part)
-    manifest[0]["big_recording_index"] = "999"
-    mp.write_csv(part, manifest, list(manifest[0]))
-    with pytest.raises(ValueError, match="names a bucket 999"):
+    fields = list(manifest[0])
+    if damage == "bucket":
+        manifest[0]["big_recording_index"] = "999"
+    elif damage == "missing":
+        manifest.clear()
+    else:
+        manifest.append(manifest[0])
+    mp.write_csv(part, manifest, fields)
+    with pytest.raises(ValueError, match=message):
         merge(two_parts, out_dir(tmp_path))
     assert not list(out_dir(tmp_path).iterdir())
 

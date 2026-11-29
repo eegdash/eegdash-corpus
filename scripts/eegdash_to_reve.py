@@ -533,11 +533,12 @@ def convert_shard(dataset: str, subjects: list[str] | None, cache_dir: Path, out
                   n_jobs: int = 1, bank: Bank | None = None,
                   compress: bool = True, bids_root: Path | None = None) -> dict:
     """Convert one subject shard and publish it after all its files are written."""
-    if dataset_family(dataset) in HELD_OUT or (bids_root and dataset_family(Path(bids_root).name) in HELD_OUT):
-        raise SystemExit(f"{dataset} is an OpenEEGBench evaluation set and must not be pretrained on")
     out = Path(out)
     cache_dir = Path(cache_dir)
     root = Path(bids_root) if bids_root else cache_dir / dataset
+    sources = (dataset, root.name, root.resolve().name)
+    if HELD_OUT.intersection(map(dataset_family, sources)):
+        raise SystemExit(f"{dataset} uses an OpenEEGBench evaluation set and must not be pretrained on")
     local = bids_root is not None or bool(LOCAL_DATASET_ID.fullmatch(dataset))
     files = None
     if (offline and not bids_root) or (local and LOCAL_DATASET_ID.fullmatch(root.name)):

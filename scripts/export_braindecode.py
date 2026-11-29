@@ -51,8 +51,14 @@ def export_braindecode(
     indices = np.arange(start, stop)
     session_ids = group["session"][start:stop]
     sessions = group.attrs["sessions"]
-    first = np.array([session["first_sample"] for session in sessions])
-    within_session = indices - first[session_ids]
+    ends = np.cumsum([session["n_samples"] for session in sessions])
+    if (
+        not len(ends)
+        or ends[-1] != n_windows
+        or not np.array_equal(session_ids, np.searchsorted(ends, indices, side="right"))
+    ):
+        raise ValueError(f"bucket {bucket}: inconsistent session index")
+    within_session = indices - np.r_[0, ends[:-1]][session_ids]
     metadata = pd.DataFrame(
         {
             "target": -1,
