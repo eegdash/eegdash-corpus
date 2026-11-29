@@ -175,10 +175,10 @@ snapshots), `run/loss.csv` (one row per epoch) and `states/$RUN/` (a state per e
 |---|---|
 | `corpus/` | `eegdash-corpus-v0.csv`: the 77 datasets (ids, paradigm, archive, subjects, sessions, hours, channels, native rate, licence); `LICENSES.csv`: one row per dataset with its licence, licence URL, authors and source DOI; `excluded-datasets.csv`: the datasets kept out by their rights; `reve-corpus.csv`: every dataset of REVE's own pretraining corpus and release card, with what became of it here |
 | `conversion/` | the records of the released store: `eegdash-corpus-v0-CONVERSION_REPORT.md` (sessions and hours per dataset, skipped recordings, dropped channels), `-buckets.csv` (one row per bucket: dataset, shard, samples, sessions, channels), `-manifest.csv` (one row per session: source BIDS file, bucket, channels, duration, native rate, subject, session, run, task), `-shards.tsv` (the 418 shards: dataset, mode, subjects, records, estimated hours), `-SHA256SUMS` (every file of the store), `-hf-verify.txt` (the check of the Hugging Face copy against that list: 0 mismatches) |
-| `scripts/eegdash_to_reve.py` | converts one shard (one dataset, or part of its subjects) from EEGDash's cache into REVE's layout; `--format zarr` writes the published form |
+| `scripts/eegdash_to_reve.py` | converts one shard (one dataset, or part of its subjects) from EEGDash's cache into the published Zarr layout |
 | `scripts/make_shards.py` | plans the conversion: scans recording headers and sidecars in the raw cache (no data read) and packs subjects into shards |
 | `scripts/order_shards.py` | orders a shard list by measured minutes, largest first, finished shards left out |
-| `scripts/merge_parts.py` | merges finished parts into one store, verifies it and writes the three side files (manifest, buckets, conversion report); `relabel` renames a dataset id in a merged store, `licence` writes each dataset's licence into its buckets |
+| `scripts/merge_parts.py` | publishes ordered finished parts as one Zarr store with its bucket and session CSVs; `relabel` renames a dataset id in a merged store, `licence` writes each dataset's licence into its buckets |
 | `scripts/check_layout.py` | loads a store with reve_eeg's own data-loading code and pulls training batches: the test that a store is what `train.py` reads |
 | `scripts/export_encoder.py` | converts reve_eeg's `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot) into braindecode's REVE state dict |
 | `scripts/run_openeegbench.py` | scores one set of weights on OpenEEGBench (`run`), tabulates the results (`summarize`, `compare`, strategies named probe and fine-tune), checks and stages the task datasets (`cache`, `stage`) and merges a label scored on two machines (`merge`) |
@@ -275,6 +275,10 @@ The corpus page gives the [full dataset and paradigm breakdown](https://eegdash.
 
 ## 7. Reproduce the conversion
 
+Use a current EEGDash checkout for these build scripts. They reuse its raw
+corpus status and BIDS readers. The pinned environment in section 8 records
+the original training run.
+
 The steps below document how the released store was built. They are not needed to read it.
 
 The usage lines of the scripts, and the commands below, use six shell variables; set them to your own paths:
@@ -319,27 +323,47 @@ many machines as are available. The converter refuses the source datasets of the
 
 ```bash
 tail -n +2 $CONVROOT/plan/eegdash-corpus-v0.tsv | while IFS=$'\t' read -r shard dataset mode subjects _; do
-  args=(--dataset "$dataset" --cache-dir "$EEGDASH_CACHE" --out "$CONVROOT/parts_zarr/$shard" --format zarr --n-jobs 8)
+  args=(--dataset "$dataset" --cache-dir "$EEGDASH_CACHE" --out "$CONVROOT/parts_zarr/$shard" --n-jobs 8)
   [ "$mode" = online ] && args+=(--online)
   [ "$subjects" != all ] && args+=(--subjects $subjects)
   python scripts/eegdash_to_reve.py "${args[@]}" > "$LOGS/shard-$shard.out" 2>&1
 done
 ```
 
-A finished part carries `_DONE` and a second run skips it. `order_shards.py` sorts a list by the minutes each shard
+A finished part carries `_DONE`. A rerun of the same selection and electrode bank
+reuses it. To use a custom bank, pass `--positions-json BANK.json` with a
+`{name: [x, y, z]}` mapping in metres. If the bank changes, choose a new part path.
+Older parts without a bank fingerprint can be merged. Reconvert to a new part
+path if you need to resume or mix them with newly converted parts of the same dataset.
+Parts made with different banks can share a release when they come from different
+datasets. `order_shards.py` sorts a list by the minutes each shard
 took (read from those logs), for scheduling.
 
-**4. Merge and check.** The merge hard-links the parts' chunks into `<out>/<name>.zarr` and writes
-`<name>-manifest.csv`, `<name>-buckets.csv` and `<name>-CONVERSION_REPORT.md` beside it (the released ones are in
-`conversion/`). `licence` then writes each dataset's licence into its buckets and the root. `check_layout.py` needs
-the patched reve_eeg checkout of step 5.
+**4. Merge and check.** Merge publishes a new directory at `<out>/<name>/`.
+It holds `<name>.zarr`, `<name>-manifest.csv`, and `<name>-buckets.csv`.
+The merge command calls EEGDash's `eegdash.corpus_merge.merge_parts()`.
+Use `--link copy` if the parts and output are on different filesystems.
+With `--base PATH.zarr`, a new release can include a previously published store
+while preserving its bucket numbers. Keep the base session CSV next to its store.
 
 ```bash
-python scripts/merge_parts.py --parts $CONVROOT/parts_zarr --out $CONVROOT/zarr \
-    --name eegdash-corpus-v0 --shards $CONVROOT/plan/eegdash-corpus-v0.tsv
-python scripts/merge_parts.py licence --store $CONVROOT/zarr/eegdash-corpus-v0.zarr --table corpus/eegdash-corpus-v0.csv
-REVE_EEG=$REVE_EEG python scripts/check_layout.py $CONVROOT/zarr/eegdash-corpus-v0.zarr
+name=eegdash-corpus-v0
+release="$CONVROOT/zarr/$name"
+python scripts/merge_parts.py --parts "$CONVROOT/parts_zarr" --out "$CONVROOT/zarr" \
+    --name "$name" --shards "$CONVROOT/plan/eegdash-corpus-v0.tsv"
+python scripts/merge_parts.py licence --store "$release/$name.zarr" --table corpus/eegdash-corpus-v0.csv
+REVE_EEG=$REVE_EEG python scripts/check_layout.py "$release/$name.zarr"
 ```
+
+For a new release, use this same directory as the upload source for both Hugging
+Face and the EEGDash AWS bucket. Keep the CSVs beside the store so bucket
+numbers and session references travel with the data.
+
+To try Braindecode's native Zarr loader on a corpus slice, export selected
+windows from a local release with `python scripts/export_braindecode.py
+PATH.zarr preview.zarr --bucket 0 --count 16`. The export uses Braindecode's
+writer and stores channel-first windows in volts. Target `-1` marks unlabeled
+windows. The published REVE store still serves the full corpus.
 
 A downloaded copy of the store is checked against the released list with
 `sha256sum -c conversion/eegdash-corpus-v0-SHA256SUMS`, run from the directory that holds `eegdash-corpus-v0.zarr/`.

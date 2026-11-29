@@ -1,74 +1,33 @@
-"""Convert EEGDash recordings into the on-disk layout REVE's own train.py reads.
+"""Convert one dataset's subject shard to REVE Zarr v3 training samples.
 
-One invocation = one shard: one dataset, optionally a subset of its subjects. Shards are
-independent parts (merged later by merge_parts.py), so a Slurm array can run many at once.
-
-  python eegdash_to_reve.py --dataset ds004840 --cache-dir $EEGDASH_CACHE \
-      --out $CONVROOT/parts/ds004840_000 [--subjects 01 02] [--online] [--n-jobs 16] [--format zarr] \
-      [--no-dataset-positions]
-
---format zarr writes the published form instead: <out>/samples.zarr, one group per channel set holding the training
-samples themselves, data (N, 2000, C), cut exactly as REVE's loader cuts them (see ZarrGroupWriter, sample_offsets).
-Preprocessing is identical in both formats; only the writer differs. The memmap layout is described below.
-
-Layout written under --out (contract: reve_eeg/src/utils/data_loading.py, EEGDataset.init_files_pos):
-
-  recordings/recording_-_eeg_-_{g}.npy   RAW float32 little-endian, shape (T, C), time first, NO .npy header
-                                          (the loader opens it with np.memmap(shape=(T, C)))
-  positions/recording_-_positions_-_{g}.npy  real .npy (np.load), (C, 3) metres, from brain-bzh/reve-positions
-                                          (+ MNE's biosemi256 template; + positions aligned from the dataset, see below)
-  stats/recording_-_stats_-_{g}.npy       RAW float32, shape (n_sessions, 2, C): per-session [mean, std]
-  csv_recordings/df_big.csv               big_recording_index, duration, n_chans, chans_names, config
-  csv_recordings/df_corrected.csv         file, big_recording_index, index, duration, n_chans, mult, dataset,
-                                          class, flag_remove, flag_reduce, n_chans_to_remove
-  csv_recordings/df_stats_tmp.csv         big_recording_index, n_sessions, n_chans
-  manifest_part.csv, summary.json, _DONE  ours: provenance per session, shard summary, completion marker
-
-A "big recording" g = every session of this shard whose resolved channel set is identical, appended
-along time. A "session" = one recording (subject x session x run). Channel names are sorted inside a
-big recording so that two files listing the same electrodes in a different order share one group.
-
-Recipe (REVE paper section 3.1.1): EEG channels only, channels with a known position (the bank, rules below:
-BioSemi-256 caps, a zero typed for O, coordinates from the dataset's electrodes.tsv fitted to the bank),
-band-pass 0.5-99.5 Hz (upper edge below Nyquist), resample to 200 Hz, float32, drop recordings of
-10 s or less. Normalisation is NOT baked in: train.py z-scores each window with its session's
-mean/std at load time and clips at 15 SD. Signals are stored in microvolts.
-
-Rules that bite (the first and the last read from the loader source):
-  * sessions with duration <= 2000 samples are dropped by compute_group_segments BEFORE stats are
-    indexed, so such a session must never be written (it would shift every later stats row);
-  * the position bank is case-sensitive; its 18 case-fold duplicates share coordinates, so a
-    case-insensitive match is safe. Bare A1..D32 are 10-20 names (A1/A2 = earlobes) but a BioSemi-128
-    cap uses the same labels for its ring positions: >= 32 such names => map to biosemi128_*;
-  * a BioSemi-256 cap labels 8 rings A1..H32: >= 32 labels of rings A-D and >= 64 of rings E-H => every ring label
-    maps to biosemi256_* (MNE's template, appended to the bank), never to the 128 cap's ring or GSN's E1..E32;
-  * a zero typed for the letter O (P03, P07, P0z: SparrKULee) is tried as PO3, PO7, POz after the exact name fails;
-  * an EEG channel the bank does not know is kept when the recording's *_electrodes.tsv (BIDS inheritance) places it:
-    the file is fitted to the bank on the channels both know (rotation + uniform scale + translation, >= 8 shared,
-    RMS residual <= 10 mm, so units and frames need not be trusted), the channel keeps its dataset name and gets the
-    fitted position; otherwise it is dropped (--no-dataset-positions turns this off);
-  * a big recording with a single session needs patch 1 (patches/) in the loader.
+Each bucket groups sessions by sorted channel names and stores samples,
+positions in metres, and per-session statistics in microvolts. The writer
+keeps REVE's exclusive window end and stores the signal before normalisation.
+Run scripts/merge_parts.py on the finished parts to publish a release.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
-import shutil
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
-SFREQ = 200
-WINDOW = 2000  # samples; preprocessing.window_duration in REVE's config
-L_FREQ, H_FREQ = 0.5, 99.5
-MIN_RESOLVABLE = 3
-HELD_OUT = {"nm000139", "ds004362", "nm000112", "nm000114", "nm000109", "nm000110", "nm000113"}  # OpenEEGBench sources in EEGDash: BCIC-IV-2a, PhysioNet-MI, FACED, Mumtaz, Zyma, CHB-MIT, BCIC-2020-3
+from eegdash.const import CORPUS_EEG_EXTENSIONS as PRIMARY_EXT, LOCAL_DATASET_ID
+from eegdash.corpus_merge import HELD_OUT, PART_STORE, RECIPE, dataset_family, write_csv
+from eegdash.dataset.bids_dataset import glob_dir
+
+SFREQ, WINDOW = RECIPE["sfreq"], RECIPE["window"]
+L_FREQ, H_FREQ = RECIPE["l_freq"], RECIPE["h_freq"]
+MIN_RESOLVABLE = RECIPE["min_channels"]
 BIOSEMI_RE = re.compile(r"[A-D]([1-9]|[12]\d|3[0-2])")  # A1..D32
 RING_E_RE = re.compile(r"E([1-9]|[12]\d|3[0-2])")       # E1..E32: the fifth ring of a BioSemi-160 or -256 cap (and GSN's first 32 names)
 RING_FGH_RE = re.compile(r"[F-H]([1-9]|[12]\d|3[0-2])")  # F1..H32: the three outer rings of a BioSemi-256 cap
@@ -103,11 +62,6 @@ def strip_eeg_prefix(name: str) -> str:
     """`EEG Fp1` -> `Fp1`; a name without the prefix, or one that would become empty, is returned unchanged."""
     bare = EEG_PREFIX_RE.sub("", name.strip())
     return bare or name
-CORR_FIELDS = ["file", "big_recording_index", "index", "duration", "n_chans", "mult", "dataset", "class",
-               "flag_remove", "flag_reduce", "n_chans_to_remove"]
-
-
-# ----------------------------------------------------------------------------- position bank
 def with_biosemi_templates(names: list[str], xyz: np.ndarray) -> tuple[list[str], np.ndarray]:
     """The bank plus MNE's biosemi160 and biosemi256 templates as biosemi160_A1..E32 and biosemi256_A1..H32 (metres,
     the bank's head frame: its biosemi128_* equal MNE's biosemi128 to 0.0 mm). REVE's bank has only the 128 cap;
@@ -147,6 +101,12 @@ class Bank:
         for i, n in enumerate(self.names):
             self.fold.setdefault(n.casefold(), i)
 
+    def fingerprint(self) -> str:
+        """Hash the ordered electrode names and the effective float32 coordinates."""
+        digest = hashlib.sha256(json.dumps(self.names, separators=(",", ":")).encode())
+        digest.update(self.xyz.astype("<f4", copy=False).tobytes())
+        return digest.hexdigest()
+
     @classmethod
     def from_braindecode(cls) -> "Bank":
         """brain-bzh/reve-positions via braindecode's cached copy (REVE_POSITIONS_PATH or ~/mne_data)."""
@@ -174,7 +134,6 @@ class Bank:
                 cap = "biosemi256"
             elif sum(bool(RING_E_RE.fullmatch(n)) for n in ch_names) >= BIOSEMI160_MIN_E:
                 cap = "biosemi160"
-        cap256 = cap == "biosemi256"
         biosemi = inner >= BIOSEMI_MIN_INNER and cap is None
         kept, canonical, dropped, seen = [], [], [], set()
         for i, n in enumerate(ch_names):
@@ -213,7 +172,7 @@ def find_electrodes_tsv(root: Path, relpath: str) -> Path | None:
         if d == root or root not in d.parents:
             break
         ranked = []
-        for f in sorted(d.glob("*_electrodes.tsv")):
+        for f in glob_dir(d, "*_electrodes.tsv"):
             fe = dict(ENTITY_RE.findall(f.name))
             if "sub" in fe and "sub" in ents and fe["sub"] != ents["sub"]:
                 continue
@@ -360,92 +319,21 @@ def preprocess_recording(raw, bank: Bank, n_jobs: int = 1, electrodes: Path | No
     if typed_from_names:  # MNE filters "data" channels only; these are EEG in all but their metadata
         raw.set_channel_types({n: "eeg" for n in raw.ch_names}, verbose="ERROR")
     jobs = filter_jobs(len(raw.ch_names) * raw.n_times * 8, n_jobs)   # float64 in memory; no copy to count it
-    raw.filter(L_FREQ, min(H_FREQ, 0.45 * sfreq), n_jobs=jobs, verbose="ERROR")
+    raw.filter(L_FREQ, min(H_FREQ, RECIPE["h_freq_max_ratio"] * sfreq), n_jobs=jobs, verbose="ERROR")
     if abs(sfreq - SFREQ) > 1e-6:
-        raw.resample(SFREQ, method="polyphase", n_jobs=jobs, verbose="ERROR")
+        raw.resample(SFREQ, method=RECIPE["resample_method"], n_jobs=jobs, verbose="ERROR")
     order = np.argsort(canonical)
-    data = raw.get_data(units="uV")[order].T  # (T, C)
+    data = raw.get_data(units=RECIPE["units"])[order].T  # (T, C)
     prep = Prepared(np.ascontiguousarray(data, dtype="<f4"), [canonical[i] for i in order], dropped, sfreq,
                     typed_from_names=typed_from_names, positions=np.ascontiguousarray(pos[order], dtype=np.float32),
                     aligned=sorted(a_names))
+    if len(prep.data) <= WINDOW:
+        return Skipped("too_short", f"{len(prep.data) / SFREQ:.1f} s")
     return prep
 
 
 # ----------------------------------------------------------------------------- writer
-@dataclass
-class Group:
-    index: int
-    names: list[str]
-    n_sessions: int = 0
-    duration: int = 0
-    corr_rows: list[dict] = field(default_factory=list)
-
-
-class GroupWriter:
-    """Streams sessions into REVE's raw memmap layout, one big recording per channel set."""
-
-    def __init__(self, out: Path, dataset: str, bank: Bank):
-        self.out, self.dataset, self.bank = Path(out), dataset, bank
-        for d in ("recordings", "positions", "stats", "csv_recordings"):
-            (self.out / d).mkdir(parents=True, exist_ok=True)
-        self.groups: dict[tuple, Group] = {}
-        self.manifest: list[dict] = []
-
-    def append(self, prep: Prepared, file: str, meta: dict) -> int:
-        T, C = prep.data.shape
-        if T <= WINDOW:  # never write a session the loader will drop (stats rows would misalign)
-            raise ValueError(f"session {file} has {T} <= {WINDOW} samples; skip it before calling append")
-        key = tuple(prep.names)
-        grp = self.groups.get(key)
-        if grp is None:
-            grp = self.groups[key] = Group(len(self.groups), list(prep.names))
-            # positions of the group's first session: a bank name has one position; a name placed from a dataset's
-            # electrodes.tsv may differ by a few mm between subjects of one shard, and the first wins
-            np.save(self.out / "positions" / f"recording_-_positions_-_{grp.index}.npy", positions_of(prep, self.bank))
-        g = grp.index
-        with open(self.out / "recordings" / f"recording_-_eeg_-_{g}.npy", "ab") as f:
-            f.write(prep.data.tobytes(order="C"))
-        stats = np.stack([prep.data.mean(0), prep.data.std(0)]).astype("<f4")  # (2, C)
-        with open(self.out / "stats" / f"recording_-_stats_-_{g}.npy", "ab") as f:
-            f.write(stats.tobytes(order="C"))
-        grp.corr_rows.append(dict(file=file, big_recording_index=g, index=grp.n_sessions, duration=T, n_chans=C,
-                                  mult=1, dataset=self.dataset, **{"class": "pretrain"}, flag_remove="False",
-                                  flag_reduce="[]", n_chans_to_remove=0))
-        self.manifest.append(dict(dataset_id=self.dataset, file=file, big_recording_index=g, session_index=grp.n_sessions,
-                                  n_chans=C, duration_s=round(T / SFREQ, 2), sfreq_native=prep.sfreq_native,
-                                  n_dropped_no_position=len(prep.dropped), n_positions_aligned=len(prep.aligned), **meta))
-        grp.n_sessions += 1
-        grp.duration += T
-        return g
-
-    def finalize(self, summary: dict) -> None:
-        groups = sorted(self.groups.values(), key=lambda g: g.index)
-        big = [dict(big_recording_index=g.index, duration=g.duration, n_chans=len(g.names),
-                    chans_names=json.dumps(g.names), config=self.dataset) for g in groups]
-        corr = [r for g in groups for r in g.corr_rows]
-        stats = [dict(big_recording_index=g.index, n_sessions=g.n_sessions, n_chans=len(g.names)) for g in groups]
-        csvd = self.out / "csv_recordings"
-        write_csv(csvd / "df_big.csv", big, ["big_recording_index", "duration", "n_chans", "chans_names", "config"])
-        write_csv(csvd / "df_corrected.csv", corr, CORR_FIELDS)
-        write_csv(csvd / "df_stats_tmp.csv", stats, ["big_recording_index", "n_sessions", "n_chans"])
-        write_csv(self.out / "manifest_part.csv", self.manifest,
-                  list(self.manifest[0].keys()) if self.manifest else ["dataset_id", "file"])
-        summary.update(n_big_recordings=len(groups), n_sessions=len(corr),
-                       hours_written=round(sum(g.duration for g in groups) / SFREQ / 3600, 3))
-        (self.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
-        (self.out / "_DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
-
-
 SHARD_SAMPLES = 128  # samples per Zarr shard file: ~130 MB at 129 channels, so millions of samples are thousands of files
-
-
-def sample_offsets(T: int) -> np.ndarray:
-    """Start of every training sample in a session of T timesteps, exactly as REVE cuts them.
-
-    reve_eeg's _make_window_keys uses np.arange(start, end - window, window). The exclusive end means a session of
-    exactly k*2000 timesteps yields k-1 samples, not k — the last full window is dropped. Reproduced here on purpose,
-    so the Zarr corpus holds precisely the samples REVE trains on."""
-    return np.arange(0, T - WINDOW, WINDOW)
 
 
 @dataclass
@@ -453,14 +341,10 @@ class ZarrGroup:
     index: int
     names: list[str]
     data: object                                    # the zarr array (N, WINDOW, C)
-    positions: np.ndarray                           # (C, 3) metres, of the group's first session (as GroupWriter)
-    n_written: int = 0
+    positions: np.ndarray                           # (C, 3) metres, of the group's first session (for the whole bucket)
     pending: list = field(default_factory=list)      # sample blocks not yet written, each (n, WINDOW, C)
-    n_pending: int = 0
-    session_of_sample: list = field(default_factory=list)
     stats: list = field(default_factory=list)        # (2, C) per session
     sessions: list = field(default_factory=list)     # provenance per session
-    corr_rows: list = field(default_factory=list)
 
 
 class ZarrGroupWriter:
@@ -478,9 +362,10 @@ class ZarrGroupWriter:
 
         self.out, self.dataset, self.bank = Path(out), dataset, bank
         self.out.mkdir(parents=True, exist_ok=True)
-        self.root = zarr.open_group(self.out / "samples.zarr", mode="w")
-        self.root.attrs.update(format="reve-samples", version=1, sfreq=SFREQ, window=WINDOW, units="uV",
-                               band_pass_hz=[L_FREQ, H_FREQ], dataset=dataset)
+        self.root = zarr.open_group(self.out / PART_STORE, mode="w")
+        self.root.attrs.update(format="reve-samples", version=1, sfreq=SFREQ, window=WINDOW, units=RECIPE["units"],
+                               band_pass_hz=[L_FREQ, H_FREQ], dataset=dataset, recipe=RECIPE,
+                               position_bank_sha256=bank.fingerprint())
         self.compressors = BloscCodec(cname="zstd", clevel=5, shuffle="shuffle") if compress else None
         self.groups: dict[tuple, ZarrGroup] = {}
         self.manifest: list[dict] = []
@@ -498,15 +383,12 @@ class ZarrGroupWriter:
 
     def _flush(self, grp: ZarrGroup, final: bool = False) -> None:
         """Write pending samples in whole shards (a partial shard only at the end), so no shard is rewritten."""
-        if not grp.n_pending:
-            return
-        block = np.concatenate(grp.pending)
-        n = len(block) if final else (len(block) // SHARD_SAMPLES) * SHARD_SAMPLES
+        pending = sum(map(len, grp.pending))
+        n = pending if final else pending // SHARD_SAMPLES * SHARD_SAMPLES
         if n:
-            grp.data.resize((grp.n_written + n, WINDOW, len(grp.names)))
-            grp.data[grp.n_written:grp.n_written + n] = block[:n]
-            grp.n_written += n
-        grp.pending, grp.n_pending = ([block[n:]] if n < len(block) else []), len(block) - n
+            block = np.concatenate(grp.pending)
+            grp.data.append(block[:n])
+            grp.pending = [block[n:].copy()] if n < pending else []
 
     def append(self, prep: Prepared, file: str, meta: dict) -> int:
         T, C = prep.data.shape
@@ -514,17 +396,12 @@ class ZarrGroupWriter:
             raise ValueError(f"session {file} has {T} <= {WINDOW} samples; skip it before calling append")
         grp = self._group(prep)
         s = len(grp.sessions)
-        n = len(sample_offsets(T))
+        n = (T - 1) // WINDOW  # REVE excludes the end at T - WINDOW
         samples = prep.data[: n * WINDOW].reshape(n, WINDOW, C)   # offsets are 0, 2000, 4000, … so this is exact
-        first = grp.n_written + grp.n_pending
+        first = grp.data.shape[0] + sum(map(len, grp.pending))
         grp.pending.append(samples)
-        grp.n_pending += n
-        grp.session_of_sample += [s] * n
         grp.stats.append(np.stack([prep.data.mean(0), prep.data.std(0)]).astype("<f4"))  # over the whole session
         grp.sessions.append(dict(file=file, duration=T, n_samples=n, first_sample=first))
-        grp.corr_rows.append(dict(file=file, big_recording_index=grp.index, index=s, duration=T, n_chans=C,
-                                  mult=1, dataset=self.dataset, **{"class": "pretrain"}, flag_remove="False",
-                                  flag_reduce="[]", n_chans_to_remove=0))
         self.manifest.append(dict(dataset_id=self.dataset, file=file, big_recording_index=grp.index, session_index=s,
                                   n_chans=C, duration_s=round(T / SFREQ, 2), sfreq_native=prep.sfreq_native,
                                   n_dropped_no_position=len(prep.dropped), n_positions_aligned=len(prep.aligned),
@@ -537,25 +414,21 @@ class ZarrGroupWriter:
         for grp in groups:
             self._flush(grp, final=True)
             g = self.root[str(grp.index)]
-            g.create_array("session", data=np.asarray(grp.session_of_sample, dtype="int32"))
+            g.create_array("session", data=np.repeat(
+                np.arange(len(grp.sessions), dtype=np.int32),
+                [session["n_samples"] for session in grp.sessions],
+            ))
             g.create_array("stats", data=np.stack(grp.stats))
             g.create_array("positions", data=grp.positions)
             g.attrs.update(channels=grp.names, dataset=self.dataset, sessions=grp.sessions)
         write_csv(self.out / "manifest_part.csv", self.manifest,
                   list(self.manifest[0].keys()) if self.manifest else ["dataset_id", "file"])
-        summary.update(format="zarr", n_big_recordings=len(groups), n_sessions=sum(len(g.sessions) for g in groups),
-                       n_samples=sum(g.n_written for g in groups),
+        summary.update(format="zarr", recipe=RECIPE, position_bank_sha256=self.root.attrs["position_bank_sha256"], n_big_recordings=len(groups), n_sessions=sum(len(g.sessions) for g in groups),
+                       n_samples=sum(g.data.shape[0] for g in groups),
                        hours_written=round(sum(s["duration"] for g in groups for s in g.sessions) / SFREQ / 3600, 3),
-                       hours_in_samples=round(sum(g.n_written for g in groups) * WINDOW / SFREQ / 3600, 3))
+                       hours_in_samples=round(sum(g.data.shape[0] for g in groups) * WINDOW / SFREQ / 3600, 3))
         (self.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
         (self.out / "_DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
-
-
-def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
 
 
 # ----------------------------------------------------------------------------- records
@@ -564,6 +437,9 @@ def discover_records(cache_dir: Path, dataset: str, subjects: list[str] | None, 
     offline=False queries the catalog and downloads lazily (needed for NEMAR nm* ids)."""
     from eegdash import EEGDashDataset
 
+    if offline:
+        root = (cache_dir / dataset).resolve()
+        cache_dir, dataset = root.parent, root.name
     kwargs = dict(cache_dir=str(cache_dir), dataset=dataset, download=not offline, n_jobs=1)
     if subjects:
         kwargs["subject"] = list(subjects)
@@ -580,10 +456,9 @@ def discover_records(cache_dir: Path, dataset: str, subjects: list[str] | None, 
         d = rec.description
         return tuple(str(d.get(k) or "") for k in ("subject", "session", "run")) + (record_file(rec),)
 
+    if subjects:
+        recs = [rec for rec in recs if record_file(rec).split("/", 1)[0][4:] in subjects]
     return sorted(recs, key=sort_key)
-
-
-PRIMARY_EXT = (".set", ".vhdr", ".edf", ".bdf", ".fif", ".gdf", ".cnt")  # data files; .eeg/.fdt/.vmrk are companions
 
 
 @dataclass
@@ -605,11 +480,12 @@ class LocalRecord:
 
     @property
     def raw(self):
-        from mne_bids import BIDSPath, get_entities_from_fname, read_raw_bids
+        from mne_bids import get_bids_path_from_fname, read_raw_bids
+        from eegdash.io import tolerant
 
-        e = {k: v for k, v in get_entities_from_fname(self.path.name).items() if v is not None}
-        bp = BIDSPath(root=self.root, datatype="eeg", suffix="eeg", extension=self.path.suffix, check=False, **e)
-        return read_raw_bids(bp, verbose="ERROR")
+        bp = get_bids_path_from_fname(self.path, check=False).update(root=self.root)
+        with tolerant():
+            return read_raw_bids(bp, verbose="ERROR", on_ch_mismatch="rename")
 
 
 def discover_bids(root: Path, subjects: list[str] | None) -> list[LocalRecord]:
@@ -645,58 +521,89 @@ def record_meta(rec) -> dict:
 
 # ----------------------------------------------------------------------------- shard
 def convert_shard(dataset: str, subjects: list[str] | None, cache_dir: Path, out: Path, *, offline: bool = True,
-                  n_jobs: int = 1, max_records: int | None = None, bank: Bank | None = None,
-                  fmt: str = "memmap", compress: bool = True, bids_root: Path | None = None,
-                  use_dataset_positions: bool = True) -> dict:
-    """One shard. use_dataset_positions=False (--no-dataset-positions) drops every channel the bank does not know, as
-    before electrodes.tsv files were read."""
-    if dataset in HELD_OUT:
-        raise SystemExit(f"{dataset} is an OpenEEGBench evaluation set and must not be pretrained on")
+                  n_jobs: int = 1, bank: Bank | None = None,
+                  compress: bool = True, bids_root: Path | None = None) -> dict:
+    """Convert one subject shard and publish it after all its files are written."""
     out = Path(out)
-    if (out / "_DONE").exists():
-        print(f"{out} already complete (_DONE); nothing to do")
-        return json.loads((out / "summary.json").read_text())
-    if out.exists():
-        print(f"{out} exists without _DONE: incomplete shard, wiping")
-        shutil.rmtree(out)
+    cache_dir = Path(cache_dir)
+    root = Path(bids_root) if bids_root else cache_dir / dataset
+    sources = (dataset, root.name, root.resolve().name)
+    if HELD_OUT.intersection(map(dataset_family, sources)):
+        raise SystemExit(f"{dataset} uses an OpenEEGBench evaluation set and must not be pretrained on")
+    local = bids_root is not None or bool(LOCAL_DATASET_ID.fullmatch(dataset))
+    files = None
+    if (offline and not bids_root) or (local and LOCAL_DATASET_ID.fullmatch(root.name)):
+        from eegdash import EEGDashCorpus
+
+        report = EEGDashCorpus(root.name, cache_dir=root.parent).status().datasets[0]
+        if report.served_as:
+            root = root.with_name(report.served_as)
+        if report.entries or LOCAL_DATASET_ID.fullmatch(root.name):
+            if not report.ok:
+                raise ValueError(f"{dataset}: verify the raw cache first: {report.problems}")
+            files = {path for path, entry in report.entries.items() if entry.get("kind") == "recording"}
+    if out.resolve().is_relative_to(root.resolve()) or root.resolve().is_relative_to(out.resolve()):
+        raise ValueError(f"{out}: output and source must lie outside each other")
+    subjects = list(subjects) if subjects else None
+    if (out / "_DONE").is_file():
+        summary = json.loads((out / "summary.json").read_text())
+        if (summary.get("format"), summary.get("dataset"), summary.get("subjects") or None,
+            summary.get("recipe", RECIPE)) != ("zarr", dataset, subjects, RECIPE):
+            raise ValueError(f"{out}: finished part has a different recipe or dataset selection")
+        previous = summary.get("position_bank_sha256")
+        if previous is None or previous != (bank or Bank.from_braindecode()).fingerprint():
+            raise ValueError(f"{out}: finished part uses a different or unrecorded electrode bank; choose a new part path")
+        return summary
+    if out.exists() or out.is_symlink():
+        raise ValueError(f"{out}: choose a new part path or move the incomplete part aside")
     t0 = time.time()
     bank = bank or Bank.from_braindecode()
-    recs = discover_bids(Path(bids_root), subjects) if bids_root else discover_records(cache_dir, dataset, subjects, offline)
-    if max_records:
-        recs = recs[:max_records]
+    recs = discover_bids(root, subjects) if local else discover_records(cache_dir, root.name, subjects, offline)
     print(f"== {dataset} subjects={subjects or 'all'} offline={offline}: {len(recs)} recordings")
 
-    writer = GroupWriter(out, dataset, bank) if fmt == "memmap" else ZarrGroupWriter(out, dataset, bank, compress)
-    skipped, dropped_names, aligned_names, sfreqs = [], Counter(), Counter(), Counter()
-    n_typed_from_names = 0
-    for k, rec in enumerate(recs, 1):
-        file = record_file(rec)
-        try:
-            electrodes = record_electrodes(rec, cache_dir, dataset) if use_dataset_positions else None
-            res = preprocess_recording(rec.raw, bank, n_jobs=n_jobs, electrodes=electrodes)
-        except Exception as err:  # keep the shard going; the summary lists the failure
-            res = Skipped("load_error", f"{err.__class__.__name__}: {err}"[:300])
-        if isinstance(res, Skipped):
-            skipped.append(dict(file=file, reason=res.reason, detail=res.detail))
-            print(f"   [{k}/{len(recs)}] skip {file}: {res.reason} {res.detail}", flush=True)
-            continue
-        sfreqs[str(int(res.sfreq_native))] += 1
-        dropped_names.update(res.dropped)
-        aligned_names.update(res.aligned)
-        n_typed_from_names += res.typed_from_names
-        g = writer.append(res, file, record_meta(rec))
-        print(f"   [{k}/{len(recs)}] {file}: {res.data.shape[1]} ch, {res.data.shape[0] / SFREQ:.0f} s, "
-              f"{int(res.sfreq_native)} Hz -> group {g}" + (f", dropped {len(res.dropped)}" if res.dropped else "")
-              + (f", aligned {len(res.aligned)}" if res.aligned else "")
-              + (" (types from names)" if res.typed_from_names else ""), flush=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent, prefix=".convert-") as tmp:
+        staged = Path(tmp) / out.name
+        writer = ZarrGroupWriter(staged, dataset, bank, compress)
+        skipped, dropped_names, aligned_names, sfreqs = [], Counter(), Counter(), Counter()
+        n_typed_from_names = 0
+        for k, rec in enumerate(recs, 1):
+            file = record_file(rec)
+            if not file.startswith("sub-") or (files is not None and file not in files):
+                skipped.append(dict(file=file, reason="outside_raw_file_list", detail=""))
+                continue
+            try:
+                electrodes = record_electrodes(rec, cache_dir, root.name)
+                res = preprocess_recording(rec.raw, bank, n_jobs=n_jobs, electrodes=electrodes)
+            except Exception as err:  # the summary lists unreadable recordings
+                res = Skipped("load_error", f"{err.__class__.__name__}: {err}"[:300])
+            finally:
+                if not isinstance(rec, LocalRecord):
+                    rec.raw = None  # release any embedded samples retained by EEGDash
+            if isinstance(res, Skipped):
+                skipped.append(dict(file=file, reason=res.reason, detail=res.detail))
+                print(f"   [{k}/{len(recs)}] skip {file}: {res.reason} {res.detail}", flush=True)
+                continue
+            sfreqs[str(int(res.sfreq_native))] += 1
+            dropped_names.update(res.dropped)
+            aligned_names.update(res.aligned)
+            n_typed_from_names += res.typed_from_names
+            g = writer.append(res, file, record_meta(rec))
+            print(f"   [{k}/{len(recs)}] {file}: {res.data.shape[1]} ch, {res.data.shape[0] / SFREQ:.0f} s, "
+                  f"{int(res.sfreq_native)} Hz -> group {g}" + (f", dropped {len(res.dropped)}" if res.dropped else "")
+                  + (f", aligned {len(res.aligned)}" if res.aligned else "")
+                  + (" (types from names)" if res.typed_from_names else ""), flush=True)
 
-    summary = dict(dataset=dataset, subjects=subjects, offline=offline, n_records_seen=len(recs),
-                   n_records_typed_from_names=n_typed_from_names,
-                   skipped=skipped, skipped_by_reason=dict(Counter(s["reason"] for s in skipped)),
-                   channels_dropped_no_position=dict(dropped_names.most_common()),
-                   channels_aligned_from_dataset=dict(aligned_names.most_common()), sfreq_native_hist=dict(sfreqs),
-                   elapsed_s=round(time.time() - t0, 1))
-    writer.finalize(summary)
+        summary = dict(dataset=dataset, subjects=subjects, offline=offline, n_records_seen=len(recs),
+                       n_records_typed_from_names=n_typed_from_names,
+                       skipped=skipped, skipped_by_reason=dict(Counter(s["reason"] for s in skipped)),
+                       channels_dropped_no_position=dict(dropped_names.most_common()),
+                       channels_aligned_from_dataset=dict(aligned_names.most_common()), sfreq_native_hist=dict(sfreqs),
+                       elapsed_s=round(time.time() - t0, 1))
+        if not writer.manifest:
+            raise ValueError(f"{dataset}: no session written: {summary['skipped_by_reason']}")
+        writer.finalize(summary)
+        staged.rename(out)
     print(f"done {dataset}: {summary['n_sessions']} sessions in {summary['n_big_recordings']} big recordings, "
           f"{summary['hours_written']} h, {len(skipped)} skipped, {summary['elapsed_s']} s -> {out}")
     return summary
@@ -711,20 +618,15 @@ def main():
     ap.add_argument("--online", action="store_true", help="query the EEGDash catalog and download (NEMAR); "
                                                           "default is offline indexing of the local mirror")
     ap.add_argument("--n-jobs", type=int, default=1, help="threads for MNE filter/resample")
-    ap.add_argument("--max-records", type=int, default=None, help="cap for dry runs")
     ap.add_argument("--positions-json", default=None, help="position bank JSON (default: braindecode's cached copy)")
-    ap.add_argument("--format", choices=["memmap", "zarr"], default="memmap",
-                    help="memmap: REVE's raw layout; zarr: training samples (N, 2000, C) per channel set, one chunk each")
     ap.add_argument("--no-compress", action="store_true", help="zarr only: store chunks uncompressed")
     ap.add_argument("--bids-root", default=None, help="read this local BIDS tree directly, not through EEGDash "
                     "(datasets EEGDash does not carry, e.g. I-CARE); --dataset then only names the output")
-    ap.add_argument("--no-dataset-positions", action="store_true", help="drop every channel the position bank does not "
-                    "know, even when the recording's electrodes.tsv places it")
     a = ap.parse_args()
     bank = Bank.from_json(a.positions_json) if a.positions_json else None
     convert_shard(a.dataset, a.subjects, Path(a.cache_dir), Path(a.out), offline=not a.online,
-                  n_jobs=a.n_jobs, max_records=a.max_records, bank=bank, fmt=a.format, compress=not a.no_compress,
-                  bids_root=Path(a.bids_root) if a.bids_root else None, use_dataset_positions=not a.no_dataset_positions)
+                  n_jobs=a.n_jobs, bank=bank, compress=not a.no_compress,
+                  bids_root=Path(a.bids_root) if a.bids_root else None)
 
 
 if __name__ == "__main__":

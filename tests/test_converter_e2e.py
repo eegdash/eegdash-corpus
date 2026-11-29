@@ -1,5 +1,6 @@
 """End to end, offline: synthetic BIDS dataset -> EEGDash local discovery -> converter -> REVE loader batch."""
 
+import csv
 import json
 import warnings
 
@@ -44,80 +45,35 @@ def bank():
     return Bank(names, pos)
 
 
-def test_convert_shard_offline(cache, bank, tmp_path, reve_src, scripts_on_path):
-    out = tmp_path / "part"
-    summary = convert_shard(DSID, None, cache, out, offline=True, n_jobs=1, bank=bank)
-    assert summary["n_records_seen"] == 4
-    assert summary["skipped_by_reason"] == {"too_short": 1}
-    assert summary["n_sessions"] == 3 and summary["n_big_recordings"] == 1
-    assert summary["channels_dropped_no_position"] == {"XX7": 3}  # EOG never reaches the bank; XX7 has no position
-    assert abs(summary["hours_written"] - (40 + 30 + 25) / 3600) < 1e-3
-
-    corr = list(open(out / "csv_recordings/df_corrected.csv"))
-    assert len(corr) == 4  # header + 3 sessions
-    assert all(f"{int(s * 200)}" in line for s, line in zip((40, 30, 25), corr[1:]))  # exact sample counts at 200 Hz
-    big = json.loads(list(__import__("csv").DictReader(open(out / "csv_recordings/df_big.csv")))[0]["chans_names"])
-    assert big == sorted(CH)  # sorted canonical names, EOG and XX7 gone
-    man = list(__import__("csv").DictReader(open(out / "manifest_part.csv")))
-    assert {m["subject"] for m in man} == {"01", "02"} and man[0]["sfreq_native"] == "250.0"
-
-    # the real consumer: reve_eeg's loader builds a batch from it
-    from check_layout import check_layout
-    info = check_layout(out, batch_size=8)
-    # _make_window_keys = arange(start, end - 2000, 2000): the last 10 s of every session is never used,
-    # so 40 / 30 / 25 s give 3 + 2 + 2 windows.
-    assert info["channel_groups"] == {19: 7}
-    assert info["batch_shapes"][0][1:] == (19, 2000)
-
-
 def test_second_run_is_noop_when_done(cache, bank, tmp_path, scripts_on_path):
     out = tmp_path / "part"
     convert_shard(DSID, ["02"], cache, out, offline=True, bank=bank)
     marker = (out / "_DONE").read_text()
     convert_shard(DSID, ["02"], cache, out, offline=True, bank=bank)  # _DONE present -> skipped
     assert (out / "_DONE").read_text() == marker
+    with pytest.raises(ValueError, match="different recipe or dataset selection"):
+        convert_shard(DSID, ["01"], cache, out, bank=bank)
+    unchanged = Bank(bank.names, bank.xyz.copy())
+    assert convert_shard(DSID, ["02"], cache, out, bank=unchanged)["position_bank_sha256"] == bank.fingerprint()
+    unchanged.xyz[0, 0] += 0.001
+    with pytest.raises(ValueError, match="different or unrecorded electrode bank"):
+        convert_shard(DSID, ["02"], cache, out, bank=unchanged)
+    assert (out / "_DONE").read_text() == marker
 
 
-def test_held_out_refused(cache, bank, tmp_path):
-    with pytest.raises(SystemExit):
-        convert_shard("ds004362", None, cache, tmp_path / "x", bank=bank)
-
-
-def test_convert_shard_to_zarr_matches_what_reve_trains_on(cache, bank, tmp_path, reve_src, scripts_on_path):
-    """Raw BIDS -> converter --format zarr, the pipeline the paper publishes. The same raw files through the memmap
-    path feed REVE's own loader 7 samples; the Zarr store must hold exactly those 7, byte for byte."""
-    import zarr
-
-    from eegdash_to_reve import WINDOW
-
-    mm, zr = tmp_path / "mm", tmp_path / "zr"
-    convert_shard(DSID, None, cache, mm, offline=True, n_jobs=1, bank=bank)
-    summary = convert_shard(DSID, None, cache, zr, offline=True, n_jobs=1, bank=bank, fmt="zarr")
-    assert summary["format"] == "zarr" and summary["n_sessions"] == 3 and summary["n_samples"] == 7
-    assert summary["skipped_by_reason"] == {"too_short": 1}
-
-    g = zarr.open_group(zr / "samples.zarr", mode="r")["0"]
-    assert g["data"].shape == (7, WINDOW, 19) and g.attrs["channels"] == sorted(CH)
-    assert g["session"][:].tolist() == [0, 0, 0, 1, 1, 2, 2]          # 40 / 30 / 25 s -> 3 + 2 + 2
-
-    rows = list(__import__("csv").DictReader(open(mm / "csv_recordings/df_corrected.csv")))
-    durations = [int(r["duration"]) for r in rows]
-    memmap = np.fromfile(mm / "recordings/recording_-_eeg_-_0.npy", dtype="<f4").reshape(sum(durations), 19)
-    starts = np.cumsum([0] + durations[:-1])
-    reve = [memmap[o:o + WINDOW] for s, d in zip(starts, durations) for o in np.arange(s, s + d - WINDOW, WINDOW)]
-    assert np.array_equal(g["data"][:], np.stack(reve))
-    stats = np.fromfile(mm / "stats/recording_-_stats_-_0.npy", dtype="<f4").reshape(3, 2, 19)
-    assert np.array_equal(g["stats"][:], stats)
+@pytest.mark.parametrize("dataset", ["ds004362", "on004362"])
+def test_held_out_refused(cache, bank, tmp_path, dataset):
+    with pytest.raises(SystemExit, match="evaluation set"):
+        convert_shard(dataset, None, cache, tmp_path / "x", bank=bank)
 
 
 def test_bids_root_reads_a_tree_eegdash_does_not_carry(cache, bank, tmp_path):
     """--bids-root (I-CARE): the same tree read directly gives byte-identical samples to the EEGDash path, full
     relative paths in the manifest, and only the shard's subjects are opened."""
-    import csv
     import zarr
 
-    via_eegdash = convert_shard(DSID, ["01"], cache, tmp_path / "a", bank=bank, fmt="zarr")
-    direct = convert_shard("i-care", ["01"], tmp_path / "unused", tmp_path / "b", bank=bank, fmt="zarr",
+    via_eegdash = convert_shard(DSID, ["01"], cache, tmp_path / "a", bank=bank)
+    direct = convert_shard("i-care", ["01"], tmp_path / "unused", tmp_path / "b", bank=bank,
                            bids_root=cache / DSID)
     assert direct["n_records_seen"] == 2 and direct["n_sessions"] == via_eegdash["n_sessions"] == 2
     a = zarr.open_group(tmp_path / "a/samples.zarr", mode="r")["0"]
@@ -133,10 +89,9 @@ def test_bids_root_reads_a_tree_eegdash_does_not_carry(cache, bank, tmp_path):
 
 def test_bids_root_behind_a_symlink_keeps_full_paths(cache, bank, tmp_path):
     """EEGDash recorded bare file names behind a symlinked root (2026-09-24); the direct reader must not."""
-    import csv
 
     (tmp_path / "link").symlink_to(cache / DSID)
-    convert_shard("i-care", ["02"], tmp_path, tmp_path / "c", bank=bank, fmt="zarr", bids_root=tmp_path / "link")
+    convert_shard("i-care", ["02"], tmp_path, tmp_path / "c", bank=bank, bids_root=tmp_path / "link")
     files = [r["file"] for r in csv.DictReader(open(tmp_path / "c/manifest_part.csv"))]
     assert files == ["sub-02/eeg/sub-02_task-rest_run-01_eeg.vhdr"]      # run-02 is < 10 s and skipped
 
@@ -163,27 +118,48 @@ def cache_tsv(tmp_path_factory):
 
 
 def test_electrodes_tsv_places_a_channel_the_bank_lacks(cache_tsv, bank, tmp_path):
-    """sub-01's XX7 is kept with the position its electrodes.tsv gives after the fit; sub-02 has no file and drops it.
-    Both writers store the same positions; --no-dataset-positions drops XX7 everywhere."""
-    import csv
+    """Only the subject with an electrodes.tsv keeps XX7 after alignment."""
     import zarr
 
     truth = mne.channels.make_standard_montage("standard_1005").get_positions()["ch_pos"][XX7_TRUE]
-    s = convert_shard(TSV_DSID, None, cache_tsv, tmp_path / "mm", bank=bank)
+    s = convert_shard(TSV_DSID, None, cache_tsv, tmp_path / "part", bank=bank)
     assert s["channels_aligned_from_dataset"] == {"XX7": 1} and s["channels_dropped_no_position"] == {"XX7": 1}
     assert s["n_big_recordings"] == 2
-    man = {r["subject"]: r for r in csv.DictReader(open(tmp_path / "mm/manifest_part.csv"))}
+    with (tmp_path / "part/manifest_part.csv").open() as file:
+        man = {row["subject"]: row for row in csv.DictReader(file)}
     assert (man["01"]["n_positions_aligned"], man["02"]["n_positions_aligned"]) == ("1", "0")
-    g = int(man["01"]["big_recording_index"])
-    names = json.loads(next(r for r in csv.DictReader(open(tmp_path / "mm/csv_recordings/df_big.csv"))
-                            if int(r["big_recording_index"]) == g)["chans_names"])
-    pos = np.load(tmp_path / f"mm/positions/recording_-_positions_-_{g}.npy")
-    assert names == sorted(CH + ["XX7"]) and np.linalg.norm(pos[names.index("XX7")] - truth) < 1e-3
+    root = zarr.open_group(tmp_path / "part/samples.zarr", mode="r")
+    g = root[man["01"]["big_recording_index"]]
+    names = g.attrs["channels"]
+    assert names == sorted(CH + ["XX7"])
+    assert np.linalg.norm(g["positions"][names.index("XX7")] - truth) < 1e-3
 
-    convert_shard(TSV_DSID, None, cache_tsv, tmp_path / "zr", bank=bank, fmt="zarr")
-    zg = zarr.open_group(tmp_path / "zr/samples.zarr", mode="r")[str(g)]
-    assert zg.attrs["channels"] == names and np.array_equal(zg["positions"][:], pos)
 
-    off = convert_shard(TSV_DSID, None, cache_tsv, tmp_path / "off", bank=bank, use_dataset_positions=False)
-    assert off["channels_aligned_from_dataset"] == {} and off["channels_dropped_no_position"] == {"XX7": 2}
-    assert off["n_big_recordings"] == 1
+def test_failed_conversion_is_retryable(cache, bank, tmp_path, monkeypatch):
+    import eegdash_to_reve as converter
+
+    out = tmp_path / "part"
+    with monkeypatch.context() as scope:
+        scope.setattr(converter, "preprocess_recording", lambda *a, **kw: converter.Skipped("test"))
+        with pytest.raises(ValueError, match="no session"):
+            convert_shard(DSID, ["01"], cache, out, bank=bank)
+    assert not out.exists() and not list(tmp_path.glob(".convert-*"))
+    assert convert_shard(DSID, ["01"], cache, out, bank=bank)["n_samples"] == 5
+
+
+def test_conversion_uses_the_verified_local_file_list(cache, bank, tmp_path):
+    from eegdash.corpus import EEGDashCorpus, write_file_list
+
+    dataset = "demo-1.0"
+    root = tmp_path / dataset
+    root.symlink_to(cache / DSID, target_is_directory=True)
+    listing = tmp_path / f"{dataset}.files.csv"
+    write_file_list(root, listing)
+    lines = listing.read_text().splitlines()
+    listing.write_text("\n".join(line for line in lines if not line.startswith("sub-02/")) + "\n")
+    assert EEGDashCorpus(dataset, cache_dir=tmp_path).verify(level="hash").ok
+    out = tmp_path / "part"
+    summary = convert_shard(dataset, None, tmp_path, out, bank=bank)
+    assert summary["n_samples"] == 5 and summary["skipped_by_reason"] == {"outside_raw_file_list": 2}
+    with (out / "manifest_part.csv").open() as file:
+        assert {row["subject"] for row in csv.DictReader(file)} == {"01"}
