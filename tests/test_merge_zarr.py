@@ -205,6 +205,17 @@ def test_extension_requires_the_base_session_manifest(tmp_path, two_parts):
     assert not (out / "next").exists()
 
 
+def test_release_preserves_different_electrode_banks_across_datasets(tmp_path, two_parts, bank):
+    _, beta = sorted(two_parts.iterdir())
+    changed = Bank(bank.names, bank.xyz + 0.001)
+    gamma = make_part(two_parts, "dsA_001", "dsA", changed, [(["C3", "C4"], 5000)])
+    release = merge_parts([beta, gamma], out_dir(tmp_path), "separate")
+    root = zarr.open_group(release.store, mode="r")
+    assert [root[str(i)].attrs["position_bank_sha256"] for i in range(2)] == [
+        bank.fingerprint(), changed.fingerprint(),
+    ]
+
+
 @pytest.mark.parametrize(
     "damage, message",
     [("bucket", "names a bucket 999"), ("missing", "missing session rows"), ("duplicate", "duplicate session")],
@@ -240,6 +251,7 @@ def test_braindecode_export_preserves_windows_positions_and_session_offsets(tmp_
     bucket = zarr.open_group(source, mode="r")["0"]
     assert len(dataset) == 3
     assert dataset.description.loc[0, "licence"] == "CC-BY-4.0"
+    assert dataset.description.loc[0, "position_bank_sha256"] == bucket.attrs["position_bank_sha256"]
     coords = bucket["positions"][:]
     for i, (session, offset) in enumerate([(0, WINDOW), (1, 0), (1, WINDOW)]):
         x, target, crop, positions = dataset[i]

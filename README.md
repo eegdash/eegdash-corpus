@@ -330,11 +330,18 @@ tail -n +2 $CONVROOT/plan/eegdash-corpus-v0.tsv | while IFS=$'\t' read -r shard 
 done
 ```
 
-A finished part carries `_DONE`. A rerun of the same selection reuses it. `order_shards.py` sorts a list by the minutes each shard
+A finished part carries `_DONE`. A rerun of the same selection and electrode bank
+reuses it. To use a custom bank, pass `--positions-json BANK.json` with a
+`{name: [x, y, z]}` mapping in metres. If the bank changes, choose a new part path.
+Older parts without a bank fingerprint can be merged. Reconvert to a new part
+path if you need to resume or mix them with newly converted parts of the same dataset.
+Parts made with different banks can share a release when they come from different
+datasets. `order_shards.py` sorts a list by the minutes each shard
 took (read from those logs), for scheduling.
 
 **4. Merge and check.** Merge publishes a new directory at `<out>/<name>/`.
 It holds `<name>.zarr`, `<name>-manifest.csv`, and `<name>-buckets.csv`.
+The merge command calls EEGDash's `eegdash.corpus_merge.merge_parts()`.
 Use `--link copy` if the parts and output are on different filesystems.
 With `--base PATH.zarr`, a new release can include a previously published store
 while preserving its bucket numbers. Keep the base session CSV next to its store.

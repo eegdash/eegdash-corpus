@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 import time
@@ -21,14 +22,12 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from eegdash.const import CORPUS_EEG_EXTENSIONS as PRIMARY_EXT, LOCAL_DATASET_ID
-from eegdash.dataset._source_inference import nemar_twin_of
+from eegdash.corpus_merge import HELD_OUT, PART_STORE, RECIPE, dataset_family, write_csv
 from eegdash.dataset.bids_dataset import glob_dir
 
-RECIPE = json.loads((Path(__file__).resolve().parents[1] / "corpus/reve-v1.json").read_text())
 SFREQ, WINDOW = RECIPE["sfreq"], RECIPE["window"]
 L_FREQ, H_FREQ = RECIPE["l_freq"], RECIPE["h_freq"]
 MIN_RESOLVABLE = RECIPE["min_channels"]
-PART_STORE = "samples.zarr"
 BIOSEMI_RE = re.compile(r"[A-D]([1-9]|[12]\d|3[0-2])")  # A1..D32
 RING_E_RE = re.compile(r"E([1-9]|[12]\d|3[0-2])")       # E1..E32: the fifth ring of a BioSemi-160 or -256 cap (and GSN's first 32 names)
 RING_FGH_RE = re.compile(r"[F-H]([1-9]|[12]\d|3[0-2])")  # F1..H32: the three outer rings of a BioSemi-256 cap
@@ -43,14 +42,6 @@ ALIGN_MAX_RMS_M = 0.020   # RMS residual of that fit over the shared electrodes,
 # 10: a file that projects the electrodes onto a unit sphere (EEGLAB's export, ds002680) fits the template head to 16 mm, about
 # the spread of real 10-20 positions between people; a mirrored or random file sits far above (2026-10-18)
 FILTER_ONE_CORE_BYTES = 1_000_000_000   # a recording larger than this in memory is filtered on one core (filter_jobs)
-
-
-def dataset_family(dataset: str) -> str:
-    """Use the same release identity for a dataset and its NEMAR mirror."""
-    return nemar_twin_of(dataset) or dataset
-
-
-HELD_OUT = {dataset_family(dataset) for dataset in RECIPE["refused"]}
 
 
 def filter_jobs(n_bytes: int, n_jobs: int) -> int:
@@ -109,6 +100,12 @@ class Bank:
         self.fold: dict[str, int] = {}
         for i, n in enumerate(self.names):
             self.fold.setdefault(n.casefold(), i)
+
+    def fingerprint(self) -> str:
+        """Hash the ordered electrode names and the effective float32 coordinates."""
+        digest = hashlib.sha256(json.dumps(self.names, separators=(",", ":")).encode())
+        digest.update(self.xyz.astype("<f4", copy=False).tobytes())
+        return digest.hexdigest()
 
     @classmethod
     def from_braindecode(cls) -> "Bank":
@@ -367,7 +364,8 @@ class ZarrGroupWriter:
         self.out.mkdir(parents=True, exist_ok=True)
         self.root = zarr.open_group(self.out / PART_STORE, mode="w")
         self.root.attrs.update(format="reve-samples", version=1, sfreq=SFREQ, window=WINDOW, units=RECIPE["units"],
-                               band_pass_hz=[L_FREQ, H_FREQ], dataset=dataset, recipe=RECIPE)
+                               band_pass_hz=[L_FREQ, H_FREQ], dataset=dataset, recipe=RECIPE,
+                               position_bank_sha256=bank.fingerprint())
         self.compressors = BloscCodec(cname="zstd", clevel=5, shuffle="shuffle") if compress else None
         self.groups: dict[tuple, ZarrGroup] = {}
         self.manifest: list[dict] = []
@@ -425,19 +423,12 @@ class ZarrGroupWriter:
             g.attrs.update(channels=grp.names, dataset=self.dataset, sessions=grp.sessions)
         write_csv(self.out / "manifest_part.csv", self.manifest,
                   list(self.manifest[0].keys()) if self.manifest else ["dataset_id", "file"])
-        summary.update(format="zarr", recipe=RECIPE, n_big_recordings=len(groups), n_sessions=sum(len(g.sessions) for g in groups),
+        summary.update(format="zarr", recipe=RECIPE, position_bank_sha256=self.root.attrs["position_bank_sha256"], n_big_recordings=len(groups), n_sessions=sum(len(g.sessions) for g in groups),
                        n_samples=sum(g.data.shape[0] for g in groups),
                        hours_written=round(sum(s["duration"] for g in groups for s in g.sessions) / SFREQ / 3600, 3),
                        hours_in_samples=round(sum(g.data.shape[0] for g in groups) * WINDOW / SFREQ / 3600, 3))
         (self.out / "summary.json").write_text(json.dumps(summary, indent=1, default=str))
         (self.out / "_DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
-
-
-def write_csv(path: Path, rows: list[dict], fields: list[str]) -> None:
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(rows)
 
 
 # ----------------------------------------------------------------------------- records
@@ -559,6 +550,9 @@ def convert_shard(dataset: str, subjects: list[str] | None, cache_dir: Path, out
         if (summary.get("format"), summary.get("dataset"), summary.get("subjects") or None,
             summary.get("recipe", RECIPE)) != ("zarr", dataset, subjects, RECIPE):
             raise ValueError(f"{out}: finished part has a different recipe or dataset selection")
+        previous = summary.get("position_bank_sha256")
+        if previous is None or previous != (bank or Bank.from_braindecode()).fingerprint():
+            raise ValueError(f"{out}: finished part uses a different or unrecorded electrode bank; choose a new part path")
         return summary
     if out.exists() or out.is_symlink():
         raise ValueError(f"{out}: choose a new part path or move the incomplete part aside")

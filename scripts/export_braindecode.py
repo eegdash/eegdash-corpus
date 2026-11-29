@@ -75,7 +75,7 @@ def export_braindecode(
     events = np.column_stack((np.arange(count) * window, np.zeros(count, int), np.ones(count, int)))
     epochs = mne.EpochsArray(samples, info, events=events, event_id={"unlabeled": 1}, metadata=metadata, verbose=False)
     description = {"dataset": group.attrs["dataset"], "bucket": bucket}
-    for key in ("licence", "licence_url", "source"):
+    for key in ("licence", "licence_url", "source", "position_bank_sha256"):
         if key in group.attrs:
             description[key] = group.attrs[key]
     windows = WindowsDataset(epochs, description=description)

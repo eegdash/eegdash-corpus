@@ -53,6 +53,12 @@ def test_second_run_is_noop_when_done(cache, bank, tmp_path, scripts_on_path):
     assert (out / "_DONE").read_text() == marker
     with pytest.raises(ValueError, match="different recipe or dataset selection"):
         convert_shard(DSID, ["01"], cache, out, bank=bank)
+    unchanged = Bank(bank.names, bank.xyz.copy())
+    assert convert_shard(DSID, ["02"], cache, out, bank=unchanged)["position_bank_sha256"] == bank.fingerprint()
+    unchanged.xyz[0, 0] += 0.001
+    with pytest.raises(ValueError, match="different or unrecorded electrode bank"):
+        convert_shard(DSID, ["02"], cache, out, bank=unchanged)
+    assert (out / "_DONE").read_text() == marker
 
 
 @pytest.mark.parametrize("dataset", ["ds004362", "on004362"])
