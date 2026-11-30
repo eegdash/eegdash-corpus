@@ -4,7 +4,7 @@
 #   conda create -y -p ~/.conda/envs/reve python=3.11
 #   ~/.conda/envs/reve/bin/python -m pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu121
 #   git clone https://github.com/braindecode/braindecode.git ~/GitHub/braindecode && git -C ~/GitHub/braindecode checkout 59a1e8b8
-#   git clone https://github.com/eegdash/EEGDash.git ~/GitHub/eegdash && git -C ~/GitHub/eegdash checkout 0a70e9e
+#   git clone https://github.com/eegdash/EEGDash.git ~/GitHub/eegdash && git -C ~/GitHub/eegdash checkout 3c9fb5d
 #   ~/.conda/envs/reve/bin/python -m pip install --no-deps -e ~/GitHub/braindecode -e ~/GitHub/eegdash
 #
 # braindecode and eegdash are editable installs from those clones (not listed below); quote the SHA, not the version
