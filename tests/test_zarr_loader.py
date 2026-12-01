@@ -1,9 +1,9 @@
 """Patch 8: REVE's loader reads the Zarr corpus and hands train.py exactly what it reads from the memmap layout."""
 
 import importlib.util
-import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 import torch
 
-from eegdash_to_reve import WINDOW, Bank, Prepared, ZarrGroupWriter, write_csv
+from eegdash_to_reve import WINDOW, Bank, GroupWriter, Prepared, ZarrGroupWriter
 from check_layout import bench, check_zarr, compare, memmap_dataset, zarr_dataset
-from merge_parts import merge_parts
+from merge_parts import merge
 
 RETRAIN = Path(__file__).resolve().parents[1]
 NAMES = ["C3", "C4", "Cz", "Fz", "Pz", "F3", "F4", "P3", "P4", "O1"]
@@ -37,46 +37,23 @@ def dl(reve_src, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory):
-    """Compare with REVE's original reader over a small hand-written memmap fixture."""
+    """The same sessions through both writers and both merges: (memmap layout dir, Zarr store)."""
     tmp = tmp_path_factory.mktemp("corpus")
-    memmap = tmp / "memmap"
-    for folder in ("recordings", "positions", "stats", "csv_recordings"):
-        (memmap / folder).mkdir(parents=True)
-    bank = Bank(NAMES, np.random.default_rng(0).normal(0, 0.05, (len(NAMES), 3)))
-    sessions = {
-        "dsA": [(NAMES[:8], 30000), (NAMES[:8], 4000), (NAMES, 26001), (NAMES[:8], 12345)],
-        "dsB": [(NAMES, 50000), (NAMES[:9], 9000)],
-    }
-    rng = np.random.default_rng(1)
-    parts, big, corrected, stats = [], [], [], []
-    for dataset, records in sessions.items():
-        part = tmp / f"{dataset}_000"
-        writer = ZarrGroupWriter(part, dataset, bank)
-        by_channels = {}
-        for k, (channels, length) in enumerate(records):
-            file = f"{dataset}/r{k}"
-            data = rng.normal(0, 20, (length, len(channels))).astype("<f4")
-            names = tuple(sorted(channels))
-            writer.append(Prepared(data, list(names), [], 500.0), file, META)
-            by_channels.setdefault(names, []).append((file, data))
-        writer.finalize({})
-        parts.append(part)
-        for names, group in by_channels.items():
-            index = len(big)
-            meta = dict(big_recording_index=index, n_chans=len(names))
-            samples = np.concatenate([data for _, data in group])
-            samples.tofile(memmap / f"recordings/recording_-_eeg_-_{index}.npy")
-            np.save(memmap / f"positions/recording_-_positions_-_{index}.npy", bank.positions(list(names)))
-            moments = np.stack([[data.mean(0), data.std(0)] for _, data in group])
-            moments.astype("<f4").tofile(memmap / f"stats/recording_-_stats_-_{index}.npy")
-            big.append(dict(**meta, duration=len(samples), chans_names=json.dumps(names), config=dataset))
-            stats.append(dict(**meta, n_sessions=len(group)))
-            corrected.extend(dict(**meta, index=k, file=file, duration=len(data), flag_reduce="[]",
-                                  flag_remove="False", n_chans_to_remove=0)
-                             for k, (file, data) in enumerate(group))
-    for suffix, rows in (("big", big), ("corrected", corrected), ("stats_tmp", stats), ("stats", stats)):
-        write_csv(memmap / f"csv_recordings/df_{suffix}.csv", rows, list(rows[0]))
-    return memmap, merge_parts(parts, tmp / "zarr", "eegdash-corpus-v0").store
+    bank = Bank(NAMES, np.random.default_rng(0).normal(0, 0.05, (len(NAMES), 3)).astype(np.float32))
+    sessions = {"dsA": [(NAMES[:8], 30000), (NAMES[:8], 4000), (NAMES, 26001), (NAMES[:8], 12345)],
+                "dsB": [(NAMES, 50000), (NAMES[:9], 9000)]}
+    for fmt, writer in (("mm", GroupWriter), ("zr", ZarrGroupWriter)):
+        for ds, rows in sessions.items():
+            w = writer(tmp / f"parts_{fmt}" / f"{ds}_000", ds, bank)
+            for k, (chans, T) in enumerate(rows):
+                rng = np.random.default_rng(hash((ds, k)) % 2**32)
+                data = (rng.normal(0, 20, (T, len(chans))) + rng.normal(0, 5, len(chans))).astype("<f4")
+                w.append(Prepared(data, sorted(chans), [], 500.0), f"{ds}/r{k}", META)
+            w.finalize({})
+    merge(tmp / "parts_mm", tmp / "memmap")
+    (tmp / "shards.tsv").write_text("shard_id\ndsA_000\ndsB_000\n")
+    merge(tmp / "parts_zr", tmp / "zarr", tmp / "shards.tsv", name="eegdash-corpus-v0")
+    return tmp / "memmap", tmp / "zarr" / "eegdash-corpus-v0.zarr"
 
 
 def args_for(path, subset="all", window=WINDOW):
@@ -300,6 +277,7 @@ def test_dataloader_batches_use_getitems_and_match(dl, corpus):
 
 
 def test_old_descriptors_are_closed_between_batches(dl, tmp_path, bank8):
+    import zarr
     store = _store_with_zeros(tmp_path, bank8)
     ds = zarr_dataset(store, dl, no_masking=True)
     reader = ds.files[0].reader
@@ -307,6 +285,7 @@ def test_old_descriptors_are_closed_between_batches(dl, tmp_path, bank8):
     keys = ds.segments[::40]                                         # rows spread over several shards
     out = ds.__getitems__(keys)
     assert len(reader.fds) <= 1 and len(reader.index) <= 1
+    arr = zarr.open_group(store, mode="r")["0"]["data"]
     ref = zarr_dataset(store, dl, no_masking=True)
     assert all(torch.equal(a[0], ref[k][0]) for a, k in zip(out, keys))
 
