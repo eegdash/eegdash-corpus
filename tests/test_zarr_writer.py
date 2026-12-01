@@ -1,10 +1,12 @@
 """ZarrGroupWriter stores exactly the training samples REVE's loader would cut from the same sessions."""
 
+import json
+
 import numpy as np
 import pytest
 import zarr
 
-from eegdash_to_reve import SHARD_SAMPLES, WINDOW, Bank, Prepared, ZarrGroupWriter
+from eegdash_to_reve import SHARD_SAMPLES, WINDOW, Bank, GroupWriter, Prepared, ZarrGroupWriter, sample_offsets
 
 META = dict(subject="01", session="", run="1", task="x")
 
@@ -24,6 +26,14 @@ def prep(names, T, seed=0):
 def reve_offsets(start, end):
     """The expression in reve_eeg/src/utils/data_loading.py::_make_window_keys, verbatim."""
     return np.arange(start, end - WINDOW, WINDOW)
+
+
+@pytest.mark.parametrize("T", [2001, 3999, 4000, 4001, 7777, 10000])
+def test_sample_count_matches_reve_including_its_exact_multiple_quirk(T):
+    """A session of exactly k*2000 timesteps gives k-1 samples in REVE (exclusive end); ours must agree."""
+    assert np.array_equal(sample_offsets(T), reve_offsets(0, T))
+    if T == 4000:
+        assert len(sample_offsets(T)) == 1   # the documented quirk: two full windows fit, REVE takes one
 
 
 def test_samples_equal_the_slices_reve_would_read(tmp_path, bank):
@@ -76,11 +86,32 @@ def test_one_chunk_per_sample_and_whole_shards(tmp_path, bank):
     w.finalize({})
     arr = zarr.open_group(tmp_path / "samples.zarr", mode="r")["0"]["data"]
     assert arr.chunks == (1, WINDOW, 2) and arr.shards == (SHARD_SAMPLES, WINDOW, 2)
-    total = sum(len(reve_offsets(0, len(p.data))) for p in ps)
+    total = sum(len(sample_offsets(len(p.data))) for p in ps)
     assert arr.shape[0] == total > 2 * SHARD_SAMPLES
     stored = arr[:]
-    expected = np.concatenate([p.data[:len(reve_offsets(0, len(p.data))) * WINDOW].reshape(-1, WINDOW, 2) for p in ps])
+    expected = np.concatenate([p.data[:len(sample_offsets(len(p.data))) * WINDOW].reshape(-1, WINDOW, 2) for p in ps])
     assert np.array_equal(stored, expected)
+
+
+def test_same_preprocessing_as_the_memmap_writer(tmp_path, bank):
+    """Both writers receive the same Prepared sessions; the Zarr samples are exactly REVE's windows over the memmap."""
+    ps = [prep(["C3", "C4", "Cz"], T, seed=i) for i, T in enumerate([4500, 8000])]
+    mm, zr = GroupWriter(tmp_path / "mm", "dsTEST", bank), ZarrGroupWriter(tmp_path / "zr", "dsTEST", bank)
+    for i, p in enumerate(ps):
+        mm.append(p, f"r{i}", META)
+        zr.append(p, f"r{i}", META)
+    mm.finalize({})
+    zr.finalize({})
+    T = sum(len(p.data) for p in ps)
+    memmap = np.fromfile(tmp_path / "mm/recordings/recording_-_eeg_-_0.npy", dtype="<f4").reshape(T, 3)
+    stats_mm = np.fromfile(tmp_path / "mm/stats/recording_-_stats_-_0.npy", dtype="<f4").reshape(2, 2, 3)
+    g = zarr.open_group(tmp_path / "zr/samples.zarr", mode="r")["0"]
+    starts = [0, len(ps[0].data)]
+    windows = [memmap[o:o + WINDOW] for p, s in zip(ps, starts) for o in reve_offsets(s, s + len(p.data))]
+    assert np.array_equal(g["data"][:], np.stack(windows))
+    assert np.array_equal(g["stats"][:], stats_mm)
+    s = json.loads((tmp_path / "zr/summary.json").read_text())
+    assert s["format"] == "zarr" and s["n_samples"] == len(windows) and (tmp_path / "zr/_DONE").exists()
 
 
 def test_uncompressed_option(tmp_path, bank):

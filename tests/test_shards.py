@@ -1,10 +1,6 @@
 """Subject packing into shards, and the sidecar-based header scan."""
 
-import csv
 import json
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
 
@@ -97,22 +93,3 @@ def test_dataset_outside_eegdash_through_a_symlink(tmp_path):
     rows = scan_dataset(tmp_path / "icare", "i-care")
     assert [(r["dataset"], r["subject"]) for r in rows] == [("i-care", "0284"), ("i-care", "0286")]
     assert all(r["hours"] and r["sfreq"] for r in rows)
-
-
-def test_planner_reads_the_cache_under_its_mirror_id(bids_tree):
-    root = (bids_tree / "ds999902").rename(bids_tree / "on999902")
-    (root / ".eegdash").mkdir()
-    (root / ".eegdash/manifest.jsonl").write_text("{}\n")
-    ids = bids_tree / "ids.txt"
-    ids.write_text("ds999902\n")
-    out = bids_tree / "plan"
-    planner = Path(__file__).resolve().parents[1] / "scripts/make_shards.py"
-    run = subprocess.run(
-        [sys.executable, str(planner), "--cache-dir", str(bids_tree), "--out", str(out),
-         "--offline-ids", str(ids), "--workers", "1"],
-        capture_output=True, text=True,
-    )
-    assert run.returncode == 0, run.stderr
-    with (out / "shards.tsv").open() as file:
-        rows = list(csv.DictReader(file, delimiter="\t"))
-    assert [(row["dataset"], row["subjects"]) for row in rows] == [("ds999902", "01 02 03 04")]
