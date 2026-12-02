@@ -1,5 +1,5 @@
 #!/bin/bash
-# Download eegdash-corpus-v0, the converted Zarr store (3.6 TB, 44,801 files), from Hugging Face.
+# Download eegdash-corpus-v0, the converted Zarr store (3.78 TB, 44,801 files), from Hugging Face.
 #
 #   bash download.sh /data                      # -> /data/eegdash-corpus-v0/eegdash-corpus-v0.zarr
 #   VERIFY=1 JOBS=16 bash download.sh /data     # also check every file against the published SHA-256 list

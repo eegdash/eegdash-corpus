@@ -10,7 +10,7 @@
 #   NNODES=4 NODE_RANK=0 MAIN_HOST=node01 DATA=... CKPT=... bash pretrain.sh     # on node01; NODE_RANK=1, 2, 3 on the others
 #
 # REVE's patched code is expected beside this repository (../reve_eeg, as the Quick start clones it); REVE_EEG names
-# another place. Run again with the same CKPT, it continues after the last saved epoch. It writes $CKPT/run/encoder.pth (the
+# another place. Run again with the same CKPT and SEED, it continues after the last saved epoch. It writes $CKPT/run/encoder.pth (the
 # pretrained encoder) and $CKPT/run/loss.csv. Every other setting (SEED, EPOCHS, ENCODER=small, WORKERS,
 # MIXED_PRECISION, ...) is train.sh's, which this script calls: its header lists them.
 set -euo pipefail
@@ -23,7 +23,7 @@ export RUN=${RUN:-reve-base-v0-seed$SEED}
 grep -q "PATCH 8" "$REVE_EEG/src/utils/data_loading.py" 2> /dev/null || {
   echo "no patched reve_eeg at $REVE_EEG: clone it at 06a7059 and run patches/apply_patches.sh (README, Quick start)" >&2; exit 1; }
 
-GPUS=${GPUS:-$(nvidia-smi -L | wc -l)}                    # the GPUs of this machine
+GPUS=${GPUS:-$(nvidia-smi -L | wc -l)}                    # the GPUs of this machine; fewer than it has: also set CUDA_VISIBLE_DEVICES
 export NNODES=${NNODES:-1}
 export NPROC=$((NNODES * GPUS))                           # processes over all machines, one per GPU
 if [ "$NNODES" -gt 1 ]; then                              # where the machines find each other
