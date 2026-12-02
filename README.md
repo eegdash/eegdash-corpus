@@ -2,7 +2,7 @@
 
 **eegdash-corpus-v0** is 77 public EEG datasets served through [EEGDash](https://github.com/eegdash/EEGDash) from
 OpenNeuro and NEMAR, converted once with the preprocessing recipe of the REVE EEG foundation model into one Zarr store
-of 632 buckets, 14,074.7 hours and 6.21 billion tokens per epoch (3.6 TB). This repository holds the code and the
+of 632 buckets, 14,074.7 hours and 6.21 billion tokens per epoch (3.78 TB to download). This repository holds the code and the
 records that built it; the data is on Hugging Face, gated, at
 [EEGDash/eegdash-corpus-v0](https://huggingface.co/datasets/EEGDash/eegdash-corpus-v0) (tag `v1.0`), and the corpus
 is described in *EEGDash Corpus: A Training-Ready Public Corpus for EEG Foundation Models* (MLESP 2026, with IEEE
@@ -29,7 +29,7 @@ Three steps, the same on a workstation or a cluster; the tutorial page
 [Pretraining REVE](https://eegdash.org/corpus/pretraining_reve.html) walks through them.
 
 ```bash
-# 1. Download the corpus (3.6 TB), with the newest Hugging Face client in a small environment of its own
+# 1. Download the corpus (3.78 TB), with the newest Hugging Face client in a small environment of its own
 git clone https://github.com/eegdash/eegdash-corpus.git && cd eegdash-corpus
 python3.11 -m venv ../hf-env && source ../hf-env/bin/activate
 pip install -U huggingface_hub hf_xet
@@ -55,7 +55,7 @@ a conda environment's `python` for instance.
 
 The download runs for hours, so start it where it survives a logout (`tmux`, `screen` or a job); run again after
 an interruption, it goes on where it stopped. `VERIFY=1 JOBS=16 bash download.sh /data` also checks every file
-against the published SHA-256 list and ends with `checksums OK`. On an HPC cluster the download took about
+against the published SHA-256 list and prints `checksums OK`, then the `DATA=` line. On an HPC cluster the download took about
 5.5 hours (near 200 MB/s) and the check about 3.5 hours.
 
 **Pretrain on one machine.** Step 3 above: one line, and `pretrain.sh` uses every GPU the machine has.
@@ -134,11 +134,11 @@ DATA=<store> CKPT=<directory> bash pretrain.sh
 | setting | default | meaning |
 |---|---|---|
 | `DATA` | required | The store, `…/eegdash-corpus-v0.zarr`; `download.sh` prints the path. |
-| `CKPT` | required | The directory the run writes to. Run again with the same one, the run continues after its last saved epoch. |
+| `CKPT` | required | The directory the run writes to. Run again with the same one and the same `SEED`, the run continues after its last saved epoch. |
 | `SEED` | `2` | Seeds the weights and the batch order. The paper's two runs used 2 and 3. |
 | `RUN` | `reve-base-v0-seed$SEED` | The run's name: it names the saved states under `$CKPT/states/`. |
 | `REVE_EEG` | `../reve_eeg` | The patched checkout of REVE's code, by default beside this repository. |
-| `GPUS` | all of the machine's | The number of GPUs to use on each machine. |
+| `GPUS` | all of the machine's | The number of GPUs to use on each machine. Fewer than the machine has also needs `CUDA_VISIBLE_DEVICES` (reve_eeg sizes its sampler and schedule from the GPUs it sees). |
 | `NNODES` | `1` | The number of machines. |
 | `NODE_RANK` | required when `NNODES` > 1 | The index of the machine the line runs on, 0 on the first. |
 | `MAIN_HOST` | required when `NNODES` > 1 | The name of the first machine; the others connect to it. |
@@ -151,7 +151,8 @@ DATA=<store> RUN=<name> CKPT=<directory> REVE_EEG=<checkout> SEED=<n> bash train
 
 `pretrain.sh` calls `train.sh`, the script that launches REVE's trainer, and passes these settings on; they can be
 set on the `pretrain.sh` line too. Called by itself, `train.sh` needs `DATA`, `RUN`, `CKPT`, `REVE_EEG` and `SEED`,
-and takes `NNODES` (default 1) and `NPROC`, the number of processes over all machines (default 1).
+and takes `NNODES` (default 1) and `NPROC`, the number of processes over all machines (default 1); fewer GPUs than a
+machine has also need `CUDA_VISIBLE_DEVICES`, as for `GPUS`.
 
 | setting | default | meaning |
 |---|---|---|
@@ -167,7 +168,7 @@ and takes `NNODES` (default 1) and `NPROC`, the number of processes over all mac
 | `ACCELERATE_ARGS` | none | Extra flags for `accelerate launch`. `pretrain.sh` sets them on several machines. |
 
 A run writes under `$CKPT`: `run/encoder.pth` (the pretrained encoder, at the end), `run/encoder_epoch_<k>.pth` (the
-snapshots), `run/loss.csv` (one row per epoch) and `states/$RUN/` (a state per epoch, to continue from).
+snapshots), `run/loss.csv` (one row per epoch) and `states/$RUN/` (the states to continue from: at most the five newest epochs, plus `last`).
 
 ## 3. What is here
 
@@ -180,7 +181,7 @@ snapshots), `run/loss.csv` (one row per epoch) and `states/$RUN/` (a state per e
 | `scripts/order_shards.py` | orders a shard list by measured minutes, largest first, finished shards left out |
 | `scripts/merge_parts.py` | merges finished parts into one store, verifies it and writes the three side files (manifest, buckets, conversion report); `relabel` renames a dataset id in a merged store, `licence` writes each dataset's licence into its buckets |
 | `scripts/check_layout.py` | loads a store with reve_eeg's own data-loading code and pulls training batches: the test that a store is what `train.py` reads |
-| `scripts/export_encoder.py` | converts reve_eeg's `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot) into braindecode's REVE state dict |
+| `scripts/export_encoder.py` | converts reve_eeg's `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot) into braindecode's REVE state dict; needs braindecode: the full `requirements.txt` environment has it; with `requirements-pretraining.txt`, install it in an environment of its own (braindecode 2 needs torch >= 2.6, that environment has 2.5.1) |
 | `scripts/run_openeegbench.py` | scores one set of weights on OpenEEGBench (`run`), tabulates the results (`summarize`, `compare`, strategies named probe and fine-tune), checks and stages the task datasets (`cache`, `stage`) and merges a label scored on two machines (`merge`) |
 | `scripts/plot_loss.py`, `scripts/estimate_epochs.py` | read the trainer's log: the loss per epoch and per iteration; how many epochs fit in a time budget |
 | `scripts/*.txt`, `scripts/dry_shards.tsv` | id lists for `make_shards.py` (`openneuro_ids_other.txt`, `_hbn.txt`, `_peers.txt`: the 56 OpenNeuro datasets; `nemar_ids.txt`: 9 of the 21 NEMAR datasets, the other 12 are listed in `corpus/eegdash-corpus-v0.csv`); a test fixture |
@@ -249,7 +250,12 @@ duplicates it).
 `EEGDashCorpus`, in EEGDash's current `develop` version
 ([EEGDash #521](https://github.com/eegdash/EEGDash/pull/521)), fetches the raw recordings the store was converted
 from, out of the archives. It reads its list of datasets from the corpus table, `corpus/eegdash-corpus-v0.csv`.
-In Python the corpus's name is enough, because EEGDash ships a copy of the table:
+The corpus's name is enough, because EEGDash ships a copy of the table. Until the next EEGDash release, install that
+version:
+
+```bash
+pip install git+https://github.com/eegdash/EEGDash.git
+```
 
 ```python
 from eegdash import EEGDashCorpus
@@ -261,11 +267,11 @@ for recording in corpus.records():
     raw = recording.raw
 ```
 
-The command line takes the table's path, not the name, so have the file first: clone this repository, or save
-the table from the [corpus page](https://eegdash.org/corpus/v0.html#download).
+The command line takes the same name, the table's path (this repository's copy, or the one saved from the
+[corpus page](https://eegdash.org/corpus/v0.html#download)) or dataset ids separated by commas:
 
 ```bash
-python -m eegdash.corpus download corpus/eegdash-corpus-v0.csv --cache-dir eegdash-cache
+python -m eegdash.corpus download eegdash-corpus-v0 --cache-dir eegdash-cache
 python -m eegdash.corpus verify corpus/eegdash-corpus-v0.csv --cache-dir eegdash-cache --level hash
 ```
 

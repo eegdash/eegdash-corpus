@@ -14,6 +14,7 @@
 #   SEED              required: initialisation and batch order         SEED=2            (the paper's runs used 2 and 3)
 #   NNODES            number of machines, default 1                    NNODES=4
 #   NPROC             processes (GPUs) over all machines, default 1    NPROC=16
+#                     (fewer GPUs than a machine has: also set CUDA_VISIBLE_DEVICES, reve_eeg counts the visible ones)
 #   ENCODER           REVE's Hydra group encoder=, default base        ENCODER=small
 #   EPOCHS            default 17                                       EPOCHS=17
 #   BS                global batch size, default 300                   BS=300

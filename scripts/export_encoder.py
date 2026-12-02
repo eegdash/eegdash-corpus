@@ -1,6 +1,9 @@
 """Turn reve_eeg's `encoder.pth` (saved at the end of train.py, or an `encoder_epoch_<k>.pth` snapshot) into a
 braindecode REVE state dict that finetune_reve.py --checkpoint and OpenEEGBench can load.
 
+Needs braindecode: the full requirements.txt environment has it; requirements-pretraining.txt leaves it out, and
+braindecode 2 needs torch >= 2.6 while that environment has torch 2.5.1, so then run this script in one of its own.
+
 Key names: reve_eeg's local REVE class loads the Hugging Face `brain-bzh/reve-base` state dict with
 strict=True (src/models/encoder.py), and braindecode's REVE.from_pretrained loads the same HF repo, so
 the two key sets are expected to match except for braindecode's classification head (`final_layer.*`).
@@ -20,9 +23,8 @@ replaces the auto-generated README.md with a model card (licence, how to load, S
 import argparse, hashlib, re, torch
 from pathlib import Path
 
-DEFAULT_NOTE = ("REVE-Base encoder trained from scratch on the `reve-public-nc` corpus (named `eegdash-corpus-v0` in the "
-                "submitted paper): 66 public datasets of the REVE release (65 through EEGDash plus I-CARE), 45,549 hours "
-                "of EEG. Pass --card-note for a camera-ready run on `eegdash-corpus-v0` (77 datasets, without I-CARE).")
+DEFAULT_NOTE = ("REVE-Base encoder trained from scratch on `eegdash-corpus-v0`: 77 public EEG datasets served through "
+                "EEGDash from OpenNeuro and NEMAR (no I-CARE), 14,074.7 hours of EEG. Pass --card-note for another run.")
 
 def arch_from_state_dict(sd: dict, head_dim: int = 64) -> dict:
     """embed_dim from the patch embedding, depth from the highest transformer layer index, heads from to_qkv."""
