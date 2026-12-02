@@ -152,7 +152,7 @@ sympy==1.13.1
 tabulate==0.10.0
 threadpoolctl==3.6.0
 tokenizers==0.22.2
-torch==2.5.1+cu121
+torch==2.13.0
 torch-einops-utils==0.1.25
 torchaudio==2.5.1+cu121
 torchinfo==1.8.0
