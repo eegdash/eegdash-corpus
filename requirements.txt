@@ -104,7 +104,7 @@ nvidia-nvjitlink-cu12==12.9.86
 nvidia-nvtx-cu12==12.1.105
 omegaconf==2.3.1
 open-eeg-bench==0.6.0
-opentelemetry-api==1.44.0
+opentelemetry-api==1.45.2
 opentelemetry-exporter-otlp-proto-common==1.44.0
 opentelemetry-exporter-otlp-proto-http==1.44.0
 opentelemetry-proto==1.44.0
