@@ -1,4 +1,4 @@
-EEGDash Corpus: code and conversion records
+EEGDash Corpus: code
 
 Everything in this repository is licensed under the BSD 3-Clause License (LICENSE), except as stated below.
 
@@ -28,6 +28,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-The EEG data is not in this repository. The corpus is distributed on Hugging Face
-(https://huggingface.co/datasets/EEGDash/eegdash-corpus-v0), and each of its datasets keeps its own licence, listed
-per dataset in corpus/LICENSES.csv.
+The EEG data is not in this repository. The corpus is served through EEGDash
+(https://eegdash.org/corpus/reve_v0.html), and each of its datasets keeps its own licence, listed per dataset in
+corpus/LICENSES.csv.

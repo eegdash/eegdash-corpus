@@ -1,8 +1,8 @@
 #!/bin/bash
-# Pretrain REVE-Base from scratch on eegdash-corpus-v0 with the paper's settings (17 epochs, peak learning rate
-# 2.4e-4, global batch 300), with REVE's own trainer (reve_eeg) patched to read the Zarr store.
+# Pretrain REVE-Base from scratch on eegdash-corpus-reve-v0 with the baseline's settings (17 epochs, peak learning rate
+# 2.4e-4, global batch 300, betas 0.9 and 0.95; the first three are the paper's too), with REVE's own trainer (reve_eeg) patched to read the Zarr store.
 #
-#   DATA=/data/eegdash-corpus-v0/eegdash-corpus-v0.zarr CKPT=/ckpt/reve-base-v0 bash pretrain.sh
+#   DATA=/data/eegdash-corpus-reve-v0/eegdash-corpus-reve-v0.zarr CKPT=/ckpt/reve-base-reve-v0 bash pretrain.sh
 #
 # One machine: every GPU it has is used. Several machines (the paper: 16 GPUs on 4 machines): run the same line once
 # on each machine, with the number of machines, this machine's index and the first machine's name:
@@ -15,10 +15,10 @@
 # MIXED_PRECISION, ...) is train.sh's, which this script calls: its header lists them.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-: "${DATA:?set DATA to the eegdash-corpus-v0.zarr store (download.sh prints it)}"
+: "${DATA:?set DATA to the eegdash-corpus-reve-v0.zarr store (download.sh prints it)}"
 : "${CKPT:?set CKPT to a directory for the checkpoints}"
-export DATA CKPT SEED=${SEED:-2} REVE_EEG=${REVE_EEG:-$(dirname "$HERE")/reve_eeg}   # REVE's code: beside this repository unless REVE_EEG says otherwise
-export RUN=${RUN:-reve-base-v0-seed$SEED}
+export DATA CKPT SEED=${SEED:-1} REVE_EEG=${REVE_EEG:-$(dirname "$HERE")/reve_eeg}   # REVE's code: beside this repository unless REVE_EEG says otherwise
+export RUN=${RUN:-reve-base-reve-v0-seed$SEED}
 
 grep -q "PATCH 8" "$REVE_EEG/src/utils/data_loading.py" 2> /dev/null || {
   echo "no patched reve_eeg at $REVE_EEG: clone it at 06a7059 and run patches/apply_patches.sh (README, Quick start)" >&2; exit 1; }

@@ -1,6 +1,8 @@
 """Patch 8: REVE's loader reads the Zarr corpus and hands train.py exactly what it reads from the memmap layout."""
 
+import csv
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
@@ -11,13 +13,79 @@ import numpy as np
 import pytest
 import torch
 
-from eegdash_to_reve import WINDOW, Bank, GroupWriter, Prepared, ZarrGroupWriter
-from check_layout import bench, check_zarr, compare, memmap_dataset, zarr_dataset
-from merge_parts import merge
+from check_layout import WINDOW, bench, check_zarr, compare, memmap_dataset, zarr_dataset
 
 RETRAIN = Path(__file__).resolve().parents[1]
 NAMES = ["C3", "C4", "Cz", "Fz", "Pz", "F3", "F4", "P3", "P4", "O1"]
-META = dict(subject="01", session="", run="1", task="x")
+POS = np.random.default_rng(0).normal(0, 0.05, (len(NAMES), 3)).astype(np.float32)   # metres, one per name
+# One bucket per dataset and channel set, as EEGDash's converter groups sessions: (dataset, channels, session lengths)
+BUCKETS = [("dsA", NAMES[:8], (30000, 4000, 12345)), ("dsA", NAMES, (26001,)),
+           ("dsB", NAMES, (50000,)), ("dsB", NAMES[:9], (9000,))]
+
+
+def sessions_of(buckets):
+    """(dataset, sorted channels, sessions): each session (T, C) float32 microvolts at 200 Hz."""
+    out = []
+    for b, (ds, names, lengths) in enumerate(buckets):
+        rng, c = np.random.default_rng(b), len(names)
+        out.append((ds, sorted(names), [(rng.normal(0, 20, (t, c)) + rng.normal(0, 5, c)).astype("<f4") for t in lengths]))
+    return out
+
+
+def stats_of(sessions):
+    """Per-session mean and standard deviation per channel, (S, 2, C)."""
+    return np.stack([np.stack([x.mean(0), x.std(0)]) for x in sessions]).astype("<f4")
+
+
+def positions_of(names):
+    return POS[[NAMES.index(n) for n in names]]
+
+
+def write_zarr(store, buckets, compress=True):
+    """The store as EEGDash's converter and merge write it (README, Reading the store): one group per bucket, one
+    chunk per sample, 128 samples per shard file, and the attributes the loader and EEGDash's store checks read."""
+    import zarr
+    from zarr.codecs import BloscCodec
+
+    root = zarr.open_group(store, mode="w")
+    root.attrs.update(format="reve-samples", version=1, sfreq=200, window=WINDOW, units="uV", band_pass_hz=[0.5, 99.5])
+    for b, (ds, names, sessions) in enumerate(buckets):
+        n = [(len(x) - 1) // WINDOW for x in sessions]   # REVE's windows: arange(0, T - 2000, 2000)
+        c, g = len(names), root.create_group(str(b))
+        data = g.create_array("data", shape=(sum(n), WINDOW, c), chunks=(1, WINDOW, c), shards=(128, WINDOW, c),
+                              dtype="float32", compressors=BloscCodec(cname="zstd", clevel=5, shuffle="shuffle") if compress else None)
+        data[:] = np.concatenate([x[:k * WINDOW].reshape(k, WINDOW, c) for x, k in zip(sessions, n)])
+        g.create_array("session", data=np.repeat(np.arange(len(n), dtype=np.int32), n))
+        g.create_array("stats", data=stats_of(sessions))
+        g.create_array("positions", data=positions_of(names))
+        first = np.cumsum([0, *n[:-1]]).tolist()
+        g.attrs.update(dataset=ds, channels=names, bucket=b, sessions=[
+            dict(file=f"{ds}/r{b}-{s}", duration=len(x), n_samples=k, first_sample=f) for s, (x, k, f) in enumerate(zip(sessions, n, first))])
+    root.attrs.update(datasets=sorted({ds for ds, _, _ in buckets}), n_buckets=len(buckets))
+    return Path(store)
+
+
+def write_memmap(layout, buckets):
+    """The same sessions in REVE's own memmap layout, one big recording per bucket, which REVE's code reads unpatched."""
+    for d in ("recordings", "positions", "stats", "csv_recordings"):
+        (layout / d).mkdir(parents=True)
+    tables = {"df_big": [], "df_corrected": [], "df_stats_tmp": []}
+    for b, (ds, names, sessions) in enumerate(buckets):
+        np.concatenate(sessions).tofile(layout / "recordings" / f"recording_-_eeg_-_{b}.npy")
+        stats_of(sessions).tofile(layout / "stats" / f"recording_-_stats_-_{b}.npy")
+        np.save(layout / "positions" / f"recording_-_positions_-_{b}.npy", positions_of(names))
+        tables["df_big"].append(dict(big_recording_index=b, duration=sum(map(len, sessions)), n_chans=len(names),
+                                     chans_names=json.dumps(names), config=ds))
+        tables["df_corrected"] += [dict(file=f"{ds}/r{b}-{s}", big_recording_index=b, index=s, duration=len(x),
+                                        n_chans=len(names), mult=1, dataset=ds, **{"class": "pretrain"}, flag_remove="False",
+                                        flag_reduce="[]", n_chans_to_remove=0) for s, x in enumerate(sessions)]
+        tables["df_stats_tmp"].append(dict(big_recording_index=b, n_sessions=len(sessions), n_chans=len(names)))
+    for name, rows in tables.items():
+        with open(layout / "csv_recordings" / f"{name}.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    return layout
 
 
 @pytest.fixture(scope="module")
@@ -37,23 +105,9 @@ def dl(reve_src, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory):
-    """The same sessions through both writers and both merges: (memmap layout dir, Zarr store)."""
-    tmp = tmp_path_factory.mktemp("corpus")
-    bank = Bank(NAMES, np.random.default_rng(0).normal(0, 0.05, (len(NAMES), 3)).astype(np.float32))
-    sessions = {"dsA": [(NAMES[:8], 30000), (NAMES[:8], 4000), (NAMES, 26001), (NAMES[:8], 12345)],
-                "dsB": [(NAMES, 50000), (NAMES[:9], 9000)]}
-    for fmt, writer in (("mm", GroupWriter), ("zr", ZarrGroupWriter)):
-        for ds, rows in sessions.items():
-            w = writer(tmp / f"parts_{fmt}" / f"{ds}_000", ds, bank)
-            for k, (chans, T) in enumerate(rows):
-                rng = np.random.default_rng(hash((ds, k)) % 2**32)
-                data = (rng.normal(0, 20, (T, len(chans))) + rng.normal(0, 5, len(chans))).astype("<f4")
-                w.append(Prepared(data, sorted(chans), [], 500.0), f"{ds}/r{k}", META)
-            w.finalize({})
-    merge(tmp / "parts_mm", tmp / "memmap")
-    (tmp / "shards.tsv").write_text("shard_id\ndsA_000\ndsB_000\n")
-    merge(tmp / "parts_zr", tmp / "zarr", tmp / "shards.tsv", name="eegdash-corpus-v0")
-    return tmp / "memmap", tmp / "zarr" / "eegdash-corpus-v0.zarr"
+    """The same sessions in both layouts: (memmap layout dir, Zarr store)."""
+    tmp, buckets = tmp_path_factory.mktemp("corpus"), sessions_of(BUCKETS)
+    return write_memmap(tmp / "memmap", buckets), write_zarr(tmp / "eegdash-corpus-reve-v0.zarr", buckets)
 
 
 def args_for(path, subset="all", window=WINDOW):
@@ -209,22 +263,12 @@ def test_compare_catches_one_changed_value(dl, corpus, tmp_path):
 
 # ---- the direct shard reader (one pread per sample) and batched reads ----------------------------------------------
 
-def _store_with_zeros(tmp_path, bank, compress=True):
+def _store_with_zeros(tmp_path, compress=True):
     """One bucket: a normal session, then 300 samples of zeros (a whole shard of zeros is never written, and zero
     chunks inside a written shard are left out of it), then another normal session."""
-    w = ZarrGroupWriter(tmp_path / "z", "dsZ", bank, compress=compress)
     rng = np.random.default_rng(5)
     sessions = [rng.normal(0, 20, (WINDOW * 100 + 7, 8)), np.zeros((WINDOW * 300 + 7, 8)), rng.normal(0, 20, (WINDOW * 60 + 7, 8))]
-    for k, d in enumerate(sessions):
-        w.append(Prepared(d.astype("<f4"), sorted(NAMES[:8]), [], 200.0), f"s{k}", dict(subject="1", session="", run="1", task="x"))
-    w.finalize({})
-    return tmp_path / "z/samples.zarr"
-
-
-@pytest.fixture
-def bank8():
-    from eegdash_to_reve import Bank
-    return Bank(NAMES, np.random.default_rng(0).normal(0, 0.05, (len(NAMES), 3)).astype(np.float32))
+    return write_zarr(tmp_path / "z.zarr", [("dsZ", sorted(NAMES[:8]), [d.astype("<f4") for d in sessions])], compress)
 
 
 def test_direct_reader_equals_zarr_for_every_sample(dl, corpus):
@@ -238,9 +282,9 @@ def test_direct_reader_equals_zarr_for_every_sample(dl, corpus):
 
 
 @pytest.mark.parametrize("compress", [True, False])
-def test_zeros_read_back_as_zeros_missing_shard_and_empty_chunks(dl, tmp_path, bank8, compress):
+def test_zeros_read_back_as_zeros_missing_shard_and_empty_chunks(dl, tmp_path, compress):
     import os, zarr
-    store = _store_with_zeros(tmp_path, bank8, compress)
+    store = _store_with_zeros(tmp_path, compress)
     arr = zarr.open_group(store, mode="r")["0"]["data"]
     shards = {int(x) for x in os.listdir(store / "0/data/c")}
     assert len(shards) < -(-arr.shape[0] // 128)                     # the fixture really has a missing shard
@@ -276,9 +320,9 @@ def test_dataloader_batches_use_getitems_and_match(dl, corpus):
         assert torch.equal(x, ref)
 
 
-def test_old_descriptors_are_closed_between_batches(dl, tmp_path, bank8):
+def test_old_descriptors_are_closed_between_batches(dl, tmp_path):
     import zarr
-    store = _store_with_zeros(tmp_path, bank8)
+    store = _store_with_zeros(tmp_path)
     ds = zarr_dataset(store, dl, no_masking=True)
     reader = ds.files[0].reader
     reader.MAX_OPEN, reader.MAX_INDEX = 1, 1
@@ -371,10 +415,10 @@ def test_threads_of_a_new_worker_do_not_close_each_others_files(dl, corpus, monk
 
 
 @pytest.mark.parametrize("compress", [True, False])
-def test_short_reads_are_completed(dl, tmp_path, bank8, compress, monkeypatch):
+def test_short_reads_are_completed(dl, tmp_path, compress, monkeypatch):
     """POSIX lets pread return fewer bytes than asked; the reader keeps reading until the chunk is whole."""
     import os, zarr
-    store = _store_with_zeros(tmp_path, bank8, compress)
+    store = _store_with_zeros(tmp_path, compress)
     arr = zarr.open_group(store, mode="r")["0"]["data"]
     real = os.pread
     monkeypatch.setattr(os, "pread", lambda fd, n, off: real(fd, max(1, n // 3), off))
@@ -383,12 +427,12 @@ def test_short_reads_are_completed(dl, tmp_path, bank8, compress, monkeypatch):
         assert np.array_equal(r.read(i), arr[i]), i
 
 
-def test_a_failed_decompression_is_retried_once_then_reported(dl, tmp_path, bank8, monkeypatch):
+def test_a_failed_decompression_is_retried_once_then_reported(dl, tmp_path, monkeypatch):
     """Job 54576735 (2026-10-02): one blosc failure (-1) on a chunk read fine for eight epochs ended the run. A single
     bad read now costs one retry; a chunk that stays unreadable raises with its file and row."""
     import zarr
     from numcodecs import blosc
-    store = _store_with_zeros(tmp_path, bank8, True)
+    store = _store_with_zeros(tmp_path, True)
     arr = zarr.open_group(store, mode="r")["0"]["data"]
     row = next(i for i in range(arr.shape[0]) if np.any(arr[i]))
     expected = arr[row]                                              # read before decompress is replaced

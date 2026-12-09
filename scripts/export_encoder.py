@@ -1,8 +1,7 @@
 """Turn reve_eeg's `encoder.pth` (saved at the end of train.py, or an `encoder_epoch_<k>.pth` snapshot) into a
-braindecode REVE state dict that finetune_reve.py --checkpoint and OpenEEGBench can load.
+braindecode REVE state dict that OpenEEGBench can load.
 
-Needs braindecode: the full requirements.txt environment has it; requirements-pretraining.txt leaves it out, and
-braindecode 2 needs torch >= 2.6 while that environment has torch 2.5.1, so then run this script in one of its own.
+Needs braindecode: the full requirements.txt environment has it; requirements-pretraining.txt leaves it out.
 
 Key names: reve_eeg's local REVE class loads the Hugging Face `brain-bzh/reve-base` state dict with
 strict=True (src/models/encoder.py), and braindecode's REVE.from_pretrained loads the same HF repo, so
@@ -12,7 +11,7 @@ This script verifies that instead of assuming it.
 The model size (embed dim, depth, heads) is read off the state dict, so Small (depth 4) and Base (depth 22)
 exports need no flags; --embed-dim/--depth/--heads override the inference.
 
-  python scripts/export_encoder.py --encoder runs/reve-base-v0-run1/encoder.pth --out runs/reve-base-v0-run1/reve_braindecode.pth
+  python scripts/export_encoder.py --encoder runs/reve-base-reve-v0-run1/encoder.pth --out runs/reve-base-reve-v0-run1/reve_braindecode.pth
   python scripts/export_encoder.py --random-init --depth 4 --out random_init_small.pth     # untrained floor, same format
   python scripts/export_encoder.py --encoder encoder.pth --out reve_braindecode.pth --push-to-hub <user>/reve-base-run3 \
          --run base-run3 --epoch final --verify     # also publish it (private) with a model card; --verify reloads it from the Hub
@@ -23,8 +22,8 @@ replaces the auto-generated README.md with a model card (licence, how to load, S
 import argparse, hashlib, re, torch
 from pathlib import Path
 
-DEFAULT_NOTE = ("REVE-Base encoder trained from scratch on `eegdash-corpus-v0`: 77 public EEG datasets served through "
-                "EEGDash from OpenNeuro and NEMAR (no I-CARE), 14,074.7 hours of EEG. Pass --card-note for another run.")
+DEFAULT_NOTE = ("REVE-Base encoder trained from scratch on `eegdash-corpus-reve-v0`: 78 public EEG datasets served "
+                "through EEGDash from OpenNeuro and NEMAR, 13,853.6 hours of EEG. Pass --card-note for another run.")
 
 def arch_from_state_dict(sd: dict, head_dim: int = 64) -> dict:
     """embed_dim from the patch embedding, depth from the highest transformer layer index, heads from to_qkv."""

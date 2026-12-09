@@ -120,7 +120,27 @@ P9_NEW = ('    first_epoch = 0\n'
           '        accelerator.print(f"Resuming at epoch {first_epoch} of {args.trainer.epochs}")\n'
           '\n'
           '    pbar = tqdm(range(first_epoch, args.trainer.epochs))\n')
-patch("src/train.py", P9_OLD, P9_NEW, "patch 9 (resume at the next epoch)")
+# 9, upgrade (2026-12-01). (a) save_state writes states/epoch_k before `last`, so a job cut during epoch_k's save
+#    resumed at k + 1 from `last` = k - 1, skipping epoch k: the next epoch now follows loss.csv's last row, written
+#    once `last` is saved (patch 3). (b) load_state restores the scheduler's cycle length and peak from the checkpoint,
+#    so a changed GPU count, corpus or LR was silently ignored: the resume now refuses a schedule other than this launch's.
+P9_V2 = ('    first_epoch = 0\n'
+         '    if args.checkpointing.load_last_state:\n'
+         '        _fresh = [getattr(scheduler.scheduler, k, None) for k in ("steps_per_cycle", "peak_lr")]  # PATCH 9: this launch\'s schedule\n'
+         '        accelerator.load_state(pjoin(args.checkpointing.state_path, "last"))\n'
+         '        _saved = [getattr(scheduler.scheduler, k, None) for k in ("steps_per_cycle", "peak_lr")]\n'
+         '        if _saved != _fresh:  # the state would keep its own cycle length and peak, silently\n'
+         '            raise ValueError(f"saved schedule (steps per cycle, peak lr) {_saved} differs from this launch\'s {_fresh}: "\n'
+         '                             "the GPU count, the corpus or the LR changed; resume with the same ones or start a new RUN")\n'
+         '        # PATCH 9: continue after loss.csv\'s last epoch, whose row is written once `last` is saved; the highest\n'
+         '        # states/epoch_<k> may be a save cut short, with `last` still at k - 1\n'
+         '        _rows = open("loss.csv").read().split() if os.path.exists("loss.csv") else []\n'
+         '        first_epoch = int(os.environ.get("REVE_START_EPOCH", int(_rows[-1].split(",")[0]) + 1 if len(_rows) > 1 else 0))\n'
+         '        accelerator.print(f"Resuming at epoch {first_epoch} of {args.trainer.epochs}")\n'
+         '\n'
+         '    pbar = tqdm(range(first_epoch, args.trainer.epochs))\n')
+patch("src/train.py", P9_NEW, P9_V2, "patch 9 (upgrade: start after loss.csv, check the schedule)", required=False) or patch(
+      "src/train.py", P9_OLD, P9_V2, "patch 9 (resume at the next epoch)")
 
 # 10. Seeding (2026-10-28). train.py never used args.seed: weights, masks and the batch order came from unseeded
 #     generators, so no run could be repeated. Worse, GroupedSampler shuffles with Python's global `random`, which
@@ -129,7 +149,7 @@ patch("src/train.py", P9_OLD, P9_NEW, "patch 9 (resume at the next epoch)")
 #     (1 - (15/16)^16) with repeats. Every run up to base-run4 and small-run1 trained that way. Now the sampler owns a
 #     random.Random(seed + epoch), identical on every rank and new each epoch (set_epoch, also right after a resume),
 #     so Accelerate's shard split covers each batch exactly once per epoch; torch is seeded with seed + rank (masking,
-#     dropout), and DDP broadcasts rank 0's initialisation, so the weights follow `seed` alone. SEED= in train_reve.sbatch.
+#     dropout), and DDP broadcasts rank 0's initialisation, so the weights follow `seed` alone. SEED= in train.sh.
 P10A_OLD = ('    def __init__(self, dataset, batch_size, drop_last, n_gpu, mode="train"):\n'
             '        self.dataset = dataset\n')
 P10A_NEW = ('    def __init__(self, dataset, batch_size, drop_last, n_gpu, mode="train", seed=None):\n'
@@ -155,7 +175,14 @@ P10B_NEW = ('            rng = random if self.seed is None else random.Random(se
             '                    for i in range(len(group_indices) // self.local_batch_size + self.drop_last)\n'
             '                ]\n'
             '            rng.shuffle(indices)\n')
-patch("src/utils/data_loading.py", P10B_OLD, P10B_NEW, "patch 10b (sampler shuffle)")
+# 10, upgrade (2026-12-01): seed + epoch and seed + rank made SEED=s + 1 replay SEED=s one epoch (one rank) later
+#     (reve-base-v0-run2, seed 2, and -run3, seed 3: loss curves correlated 0.994 at a one-epoch shift). The sampler now
+#     seeds with the string f"{seed}-{epoch}" (hashed by random, the same in every process) and torch with seed * 1000 + rank.
+P10B_V2 = (P10B_NEW.replace("random.Random(self.seed + self.epoch)  # PATCH 10: per epoch, per seed",
+                            'random.Random(f"{self.seed}-{self.epoch}")  # PATCH 10: per epoch, per seed (not seed + epoch)')
+           .replace("epoch k depends on seed + k only", "epoch k depends on (seed, k) only"))
+patch("src/utils/data_loading.py", P10B_NEW, P10B_V2, "patch 10b (upgrade: sampler seeded by seed and epoch)", required=False) or patch(
+      "src/utils/data_loading.py", P10B_OLD, P10B_V2, "patch 10b (sampler shuffle)")
 P10C_OLD = ('        return iter(self.indices)\n'
             '\n'
             '    def __len__(self):\n'
@@ -188,7 +215,11 @@ P10E_NEW = ('    accelerator = get_accelerator(args)\n'
             '    _seed = int(args.seed) + accelerator.process_index\n'
             '    _random.seed(_seed); _np.random.seed(_seed); _torch.manual_seed(_seed); _torch.cuda.manual_seed_all(_seed)\n'
             '    accelerator.print(f"seed {args.seed} (torch: + rank)")\n')
-patch("src/train.py", P10E_OLD, P10E_NEW, "patch 10e (train seed)")
+P10E_V2 = (P10E_NEW.replace("    _seed = int(args.seed) + accelerator.process_index\n",
+                            "    _seed = int(args.seed) * 1000 + accelerator.process_index  # not seed + rank: seed s + 1 would replay seed s\n")
+           .replace("(torch: + rank)", "(torch: seed * 1000 + rank)"))
+patch("src/train.py", P10E_NEW, P10E_V2, "patch 10e (upgrade: torch seeded with seed * 1000 + rank)", required=False) or patch(
+      "src/train.py", P10E_OLD, P10E_V2, "patch 10e (train seed)")
 P10F_OLD = ('    for epoch in pbar:\n'
             '        start = time.time()\n')
 P10F_NEW = ('    for epoch in pbar:\n'
@@ -196,4 +227,62 @@ P10F_NEW = ('    for epoch in pbar:\n'
             '        getattr(_bs, "batch_sampler", _bs).set_epoch(epoch)\n'
             '        start = time.time()\n')
 patch("src/train.py", P10F_OLD, P10F_NEW, "patch 10f (set_epoch per epoch)")
+
+# 11. Block masks in the model's token order (2026-11-30). create_block_masks numbered the token of patch t, channel c
+#     as t * C + c, but the MAE lays tokens out as b (c h) e and reads index k as channel k // h, patch k % h: what was
+#     hidden was the intended blocks (an electrode neighbourhood over 3 consecutive patches) scrambled across channels
+#     and time. Now c * h + t, the same draws, the same tokens per patch; every consumer (hidden tokens, their decoder
+#     positions, the loss targets) reads the indices through the same layout, so only the builder changes.
+P11_OLD = ('    masked_indices = (n_chans * flat_indices + mask).ravel()\n'
+           '    unmasked_indices = (n_chans * flat_indices + unmask).ravel()\n')
+P11_NEW = ('    # PATCH 11: the MAE lays tokens out channel-major, b (c h) e: channel c, patch t is token c * num_patches + t\n'
+           '    masked_indices = (num_patches * mask + flat_indices).ravel()\n'
+           '    unmasked_indices = (num_patches * unmask + flat_indices).ravel()\n')
+patch("src/utils/data_loading.py", P11_OLD, P11_NEW, "patch 11 (block masks in the model's token order)")
+
+# 12. Block masks cut at random and channel dropout over the whole window (2026-12-01). spatial_masking returns the
+#     hidden channels sorted, and create_block_masks kept the first int(0.55 * C) of them (the dropout draw likewise the
+#     first int(0.1 * C)), so the highest-numbered channels were rarely hidden (129-channel EGI: the last channel 0.19 of
+#     draws against 0.64 with a random cut). The quota is now cut from a random order, the dropout channels always kept.
+#     And the 2 trailing single patches were drawn without the dropout channels, so a dropped channel was visible in
+#     patch 9 or 10 in 67-71 % of draws; the paper (section 2.1) drops the whole series. Ratio, radius, blocks unchanged.
+P12A_OLD = ('    chan_indices = np.arange(n_chans)\n'
+            '\n'
+            '    # Obtain dropout masks in first pass\n'
+            '    if dropout_ratio > 0:\n'
+            '        dropout_channels = spatial_masking(pos, dropout_ratio, dropout_ratio_radius)[: int(dropout_ratio * n_chans)]\n'
+            '    else:\n'
+            '        dropout_channels = None\n'
+            '\n'
+            '    # Create block masks\n'
+            '    block_masks = [\n'
+            '        spatial_masking(pos, masking_ratio, radius_spat_mask, dropout_channels)[:num_masked_chans]\n'
+            '        for _ in range(num_block_patches)\n'
+            '    ]\n')
+P12A_NEW = ('    chan_indices = np.arange(n_chans)\n'
+            '\n'
+            '    def _cut(masked, keep):  # PATCH 12: random extras go, never the dropout channels (was: the highest indices)\n'
+            '        keep = np.array([], dtype=int) if keep is None else np.asarray(keep)\n'
+            '        return np.concatenate([keep, np.random.permutation(np.setdiff1d(masked, keep))])[:num_masked_chans]\n'
+            '\n'
+            '    # Obtain dropout masks in first pass\n'
+            '    if dropout_ratio > 0:  # PATCH 12: a random part of the drawn neighbourhood, not its lowest indices\n'
+            '        dropout_channels = np.random.permutation(spatial_masking(pos, dropout_ratio, dropout_ratio_radius))[: int(dropout_ratio * n_chans)]\n'
+            '    else:\n'
+            '        dropout_channels = None\n'
+            '\n'
+            '    # Create block masks\n'
+            '    block_masks = [\n'
+            '        _cut(spatial_masking(pos, masking_ratio, radius_spat_mask, dropout_channels), dropout_channels)\n'
+            '        for _ in range(num_block_patches)\n'
+            '    ]\n')
+patch("src/utils/data_loading.py", P12A_OLD, P12A_NEW, "patch 12a (block masks cut at random)")
+P12B_OLD = ('    isolated_masks = [\n'
+            '        spatial_masking(pos, masking_ratio, radius_spat_mask)[:num_masked_chans] for _ in range(num_isolated_patches)\n'
+            '    ]\n')
+P12B_NEW = ('    isolated_masks = [  # PATCH 12: the dropout channels stay hidden in the trailing patches too\n'
+            '        _cut(spatial_masking(pos, masking_ratio, radius_spat_mask, dropout_channels), dropout_channels)\n'
+            '        for _ in range(num_isolated_patches)\n'
+            '    ]\n')
+patch("src/utils/data_loading.py", P12B_OLD, P12B_NEW, "patch 12b (channel dropout over the trailing patches)")
 EOF
