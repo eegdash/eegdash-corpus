@@ -1,5 +1,5 @@
 """run_openeegbench.py: the summary (no package needed) groups per-seed CSVs by label and strategy, reports raw and
-chance-adjusted balanced accuracy, and places the leaderboard's REVE rows on the same tasks; the sbatch is well-formed."""
+chance-adjusted balanced accuracy, and places the leaderboard's REVE rows on the same tasks."""
 
 import json
 import subprocess

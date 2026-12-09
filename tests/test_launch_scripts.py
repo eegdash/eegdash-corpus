@@ -1,7 +1,6 @@
 """download.sh and pretrain.sh, the two scripts of the pretraining tutorial: the commands they compose, what they
 refuse, and that neither is tied to one cluster. Every external program is a stub on PATH that records its arguments."""
 
-import hashlib
 import os
 import re
 import shutil
@@ -14,72 +13,61 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 
 
-FAKE_HUB = '''"""Stand-in for huggingface_hub: records each call; FAKE_HUB_OUTCOMES says how each download call ends."""
+FAKE_EEGDASH = '''"""Stand-in for eegdash: records each call and, as EEGDash does, refuses without accept_licences=True."""
 import os
 from pathlib import Path
 
-LOG = Path(os.environ["FAKE_HUB_LOG"])
-NAMES = ["eegdash-corpus-v0.zarr/zarr.json", "eegdash-corpus-v0.zarr/0/data/c/0/0/0"]
+LOG = Path(os.environ["FAKE_LOG"])
+TERMS = "This download holds 78 datasets, each under its own licence: CC0-1.0 (52).\\nPass accept_licences=True to accept these terms and download."
 
 
-def snapshot_download(repo_id, repo_type, revision, local_dir):
-    before = sum(c.startswith("snapshot_download") for c in LOG.read_text().splitlines()) if LOG.exists() else 0
-    with LOG.open("a") as f:
-        f.write(f"snapshot_download {repo_id} {repo_type} {revision} {local_dir}\\n")
-    outcomes = os.environ.get("FAKE_HUB_OUTCOMES", "ok").split(",")
-    outcome = outcomes[min(before, len(outcomes) - 1)]
-    if outcome == "refused":  # the rate limit as the library raises it: wrapped in another error
-        try:
-            raise RuntimeError("429 Client Error: Too Many Requests for url: https://huggingface.co/api/datasets/x")
-        except RuntimeError as error:
-            raise LookupError("cannot find the requested files") from error
-    if outcome == "denied":
-        raise PermissionError("403 Client Error: Forbidden for url: https://huggingface.co/api/datasets/x")
-    dest = Path(local_dir)
-    sums = dest / "eegdash-corpus-v0-SHA256SUMS"
-    if not sums.exists():
-        dest.mkdir(parents=True, exist_ok=True)
-        sums.write_text("".join(f"{'0' * 64}  {n}\\n" for n in NAMES))
-    names = [line.split()[1] for line in sums.read_text().splitlines()]
-    for name in names[:1] if outcome == "early" else names:  # early: returns as if done with files missing
-        (dest / name).parent.mkdir(parents=True, exist_ok=True)
-        if not (dest / name).exists():
-            (dest / name).write_bytes(name.encode())
-    return str(dest)
+class LicenceTermsNotAccepted(RuntimeError):
+    pass
+
+
+class Report:
+    downloaded, skipped = 2, 1
+
+
+class EEGDashCorpus:
+    @classmethod
+    def from_server(cls, corpus_id):
+        with LOG.open("a") as f:
+            f.write(f"from_server {corpus_id}\\n")
+        return cls()
+
+    def download_zarr(self, dest, *, accept_licences=False, verify="size", n_jobs=8):
+        with LOG.open("a") as f:
+            f.write(f"download_zarr {dest} accept_licences={accept_licences} verify={verify} n_jobs={n_jobs}\\n")
+        if accept_licences is not True:
+            raise LicenceTermsNotAccepted(TERMS)
+        return Report()
 '''
 
 
 @pytest.fixture
 def stubs(tmp_path):
-    """A bin/ of stand-ins (hf, accelerate, nvidia-smi, python with a fake huggingface_hub) that log their calls to calls.log."""
+    """A bin/ of stand-ins (accelerate, nvidia-smi, python with a fake eegdash) that log their calls to calls.log."""
     bin_dir, log = tmp_path / "bin", tmp_path / "calls.log"
     bin_dir.mkdir()
-    for name in ("hf", "accelerate"):
-        (bin_dir / name).write_text(f'#!/bin/bash\necho "{name} $*" >> "{log}"\n')
+    (bin_dir / "accelerate").write_text(f'#!/bin/bash\necho "accelerate $*" >> "{log}"\n')
     (bin_dir / "nvidia-smi").write_text('#!/bin/bash\nfor i in 0 1 2 3; do echo "GPU $i: stub"; done\n')
     (bin_dir / "python").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n')
     for f in bin_dir.iterdir():
         f.chmod(0o755)
-    hub = tmp_path / "fake" / "huggingface_hub"
-    hub.mkdir(parents=True)
-    (hub / "__init__.py").write_text(FAKE_HUB)
-    (hub / "utils.py").write_text(
-        'import os\n\n\ndef disable_progress_bars(name=None):\n'
-        '    with open(os.environ["FAKE_HUB_LOG"], "a") as f:\n        f.write(f"disable_progress_bars {name}\\n")\n'
-    )
+    fake = tmp_path / "fake" / "eegdash"
+    fake.mkdir(parents=True)
+    (fake / "__init__.py").write_text(FAKE_EEGDASH)
+    (fake / "corpus.py").write_text("from eegdash import LicenceTermsNotAccepted\n")
     return bin_dir, log
 
 
 def run(script: str, args: list[str], env_extra: dict, stubs) -> subprocess.CompletedProcess:
     bin_dir, log = stubs
     keep = {k: v for k, v in os.environ.items() if k in ("HOME", "TMPDIR", "LANG")}
-    fake = {"PYTHONPATH": str(bin_dir.parent / "fake"), "FAKE_HUB_LOG": str(log), "WAIT": "0"}
+    fake = {"PYTHONPATH": str(bin_dir.parent / "fake"), "FAKE_LOG": str(log)}
     env = {**keep, "PATH": f"{bin_dir}:/usr/bin:/bin:/sbin:/usr/sbin", **fake, **env_extra}
     return subprocess.run(["bash", str(REPO / script), *args], capture_output=True, text=True, env=env)
-
-
-def downloads(log: Path) -> list[str]:
-    return [c for c in log.read_text().splitlines() if c.startswith("snapshot_download")]
 
 
 def patched_checkout(tmp_path: Path) -> Path:
@@ -90,59 +78,35 @@ def patched_checkout(tmp_path: Path) -> Path:
     return reve
 
 
-def test_download_fetches_the_tagged_store_and_prints_the_path(tmp_path, stubs):
+def test_download_prints_the_licence_terms_and_downloads_nothing_until_accepted(tmp_path, stubs):
     r = run("download.sh", [str(tmp_path / "data")], {}, stubs)
+    assert r.returncode != 0 and "DATA=" not in r.stdout
+    assert "each under its own licence" in r.stderr
+    assert r.stderr.strip().splitlines()[-1] == f"To accept them and download: ACCEPT_LICENCES=1 bash download.sh {tmp_path}/data"
+    assert stubs[1].read_text().splitlines()[-1].endswith("accept_licences=False verify=size n_jobs=8")
+    for other in ("yes", "true"):  # only 1 accepts
+        assert run("download.sh", [str(tmp_path / "data")], {"ACCEPT_LICENCES": other}, stubs).returncode != 0
+
+
+def test_download_with_acceptance_fetches_the_store_and_prints_the_path(tmp_path, stubs):
+    r = run("download.sh", [str(tmp_path / "data")], {"ACCEPT_LICENCES": "1"}, stubs)
     assert r.returncode == 0, r.stderr
-    calls = stubs[1].read_text().splitlines()
-    assert calls[0] == "hf auth whoami"
-    assert downloads(stubs[1]) == [f"snapshot_download EEGDash/eegdash-corpus-v0 dataset v1.0 {tmp_path}/data/eegdash-corpus-v0"]
-    assert {"disable_progress_bars huggingface_hub.xet_get", "disable_progress_bars huggingface_hub.http_get"} <= set(calls)
-    assert r.stdout.strip().splitlines()[-1] == f"DATA={tmp_path}/data/eegdash-corpus-v0/eegdash-corpus-v0.zarr"
+    assert stubs[1].read_text().splitlines() == [
+        "from_server eegdash-corpus-reve-v0",
+        f"download_zarr {tmp_path}/data/eegdash-corpus-reve-v0 accept_licences=True verify=size n_jobs=8"]
+    assert "2 files downloaded, 1 already there" in r.stdout
+    assert r.stdout.strip().splitlines()[-1] == f"DATA={tmp_path}/data/eegdash-corpus-reve-v0/eegdash-corpus-reve-v0.zarr"
 
 
-def test_download_waits_out_the_rate_limit_and_goes_on(tmp_path, stubs):
-    """A free account is refused after 1,000 requests in five minutes (Expanse, 2026-11-14): wait, do not stop."""
-    r = run("download.sh", [str(tmp_path / "data")], {"FAKE_HUB_OUTCOMES": "refused,refused,ok"}, stubs)
+def test_download_passes_the_check_and_the_parallel_files(tmp_path, stubs):
+    r = run("download.sh", [str(tmp_path / "data")], {"ACCEPT_LICENCES": "1", "VERIFY": "hash", "JOBS": "32"}, stubs)
     assert r.returncode == 0, r.stderr
-    assert len(downloads(stubs[1])) == 3 and r.stdout.count("rate limit") == 2
-    assert (tmp_path / "data/eegdash-corpus-v0/eegdash-corpus-v0.zarr/0/data/c/0/0/0").exists()
+    assert stubs[1].read_text().splitlines()[-1].endswith("accept_licences=True verify=hash n_jobs=32")
 
 
-def test_download_does_not_take_an_early_return_for_a_finished_store(tmp_path, stubs):
-    """When the listing request is refused the library returns the folder as it is, without an error."""
-    r = run("download.sh", [str(tmp_path / "data")], {"FAKE_HUB_OUTCOMES": "early,ok"}, stubs)
-    assert r.returncode == 0, r.stderr
-    assert len(downloads(stubs[1])) == 2
-    assert (tmp_path / "data/eegdash-corpus-v0/eegdash-corpus-v0.zarr/0/data/c/0/0/0").exists()
-
-
-def test_download_stops_on_any_other_error(tmp_path, stubs):
-    r = run("download.sh", [str(tmp_path / "data")], {"FAKE_HUB_OUTCOMES": "denied"}, stubs)
-    assert r.returncode != 0 and "403 Client Error" in r.stderr and "DATA=" not in r.stdout
-    assert len(downloads(stubs[1])) == 1
-
-
-def test_download_refuses_without_a_directory_or_a_login(tmp_path, stubs):
-    assert run("download.sh", [], {}, stubs).returncode != 0
-    (stubs[0] / "hf").write_text("#!/bin/bash\nexit 1\n")
-    r = run("download.sh", [str(tmp_path / "data")], {}, stubs)
-    assert r.returncode == 1 and "hf auth login" in r.stderr and not (tmp_path / "data").exists()
-
-
-@pytest.mark.skipif(shutil.which("sha256sum") is None, reason="sha256sum not installed")
-def test_verify_checks_the_list_and_fails_on_a_changed_file(tmp_path, stubs):
-    dest = tmp_path / "data" / "eegdash-corpus-v0"
-    (dest / "eegdash-corpus-v0.zarr").mkdir(parents=True)
-    names = [f"eegdash-corpus-v0.zarr/c{i}" for i in range(3)]
-    for n in names:
-        (dest / n).write_bytes(n.encode())
-    sums = "".join(f"{hashlib.sha256(n.encode()).hexdigest()}  {n}\n" for n in names)
-    (dest / "eegdash-corpus-v0-SHA256SUMS").write_text(sums)
-    ok = run("download.sh", [str(tmp_path / "data")], {"VERIFY": "1", "JOBS": "2"}, stubs)
-    assert ok.returncode == 0 and "checksums OK" in ok.stdout, ok.stderr
-    (dest / names[1]).write_bytes(b"changed")
-    bad = run("download.sh", [str(tmp_path / "data")], {"VERIFY": "1"}, stubs)
-    assert bad.returncode != 0 and "checksums OK" not in bad.stdout
+def test_download_refuses_without_a_directory(stubs):
+    r = run("download.sh", [], {"ACCEPT_LICENCES": "1"}, stubs)
+    assert r.returncode != 0 and "usage" in r.stderr and not stubs[1].exists()
 
 
 def launch_line(log: Path) -> str:
@@ -151,15 +115,15 @@ def launch_line(log: Path) -> str:
     return lines[0]
 
 
-def test_pretrain_on_one_machine_uses_its_gpus_and_the_papers_settings(tmp_path, stubs):
-    env = {"DATA": "/d/eegdash-corpus-v0.zarr", "CKPT": str(tmp_path / "ckpt"), "REVE_EEG": str(patched_checkout(tmp_path))}
+def test_pretrain_on_one_machine_uses_its_gpus_and_the_baselines_settings(tmp_path, stubs):
+    env = {"DATA": "/d/eegdash-corpus-reve-v0.zarr", "CKPT": str(tmp_path / "ckpt"), "REVE_EEG": str(patched_checkout(tmp_path))}
     r = run("pretrain.sh", [], env, stubs)
     assert r.returncode == 0, r.stderr
     line = launch_line(stubs[1])
     assert "--num_processes 4 --num_machines 1 " in line and "--machine_rank" not in line
     assert "--multi_gpu" in line  # stated on one machine too: a saved `accelerate config` may say one GPU
-    for setting in ("encoder=base", "data.path=/d/eegdash-corpus-v0.zarr", "trainer.epochs=17", "trainer.batch_size=300",
-                    "trainer.lr=2.4e-4", "seed=2", "name=reve-base-v0-seed2", "checkpointing.load_last_state=False"):
+    for setting in ("encoder=base", "data.path=/d/eegdash-corpus-reve-v0.zarr", "trainer.epochs=17", "trainer.batch_size=300",
+                    "trainer.lr=2.4e-4", "optimizer.betas=[0.9,0.95]", "seed=1", "name=reve-base-reve-v0-seed1", "checkpointing.load_last_state=False"):
         assert setting in line, setting
 
 
@@ -181,12 +145,12 @@ def test_pretrain_on_several_machines_passes_the_rendezvous(tmp_path, stubs):
     line = launch_line(stubs[1])
     assert "--num_processes 16 --num_machines 4 " in line and "--multi_gpu" in line
     assert "--machine_rank 2 --main_process_ip n01 --main_process_port 29500" in line
-    assert "trainer.n_nodes=4" in line and "seed=3" in line and "name=reve-base-v0-seed3" in line
+    assert "trainer.n_nodes=4" in line and "seed=3" in line and "name=reve-base-reve-v0-seed3" in line
 
 
 def test_pretrain_resumes_a_run_that_saved_a_state(tmp_path, stubs):
     ckpt = tmp_path / "ckpt"
-    (ckpt / "states" / "reve-base-v0-seed2" / "last").mkdir(parents=True)
+    (ckpt / "states" / "reve-base-reve-v0-seed1" / "last").mkdir(parents=True)
     env = {"DATA": "/d/x.zarr", "CKPT": str(ckpt), "REVE_EEG": str(patched_checkout(tmp_path))}
     assert run("pretrain.sh", [], env, stubs).returncode == 0
     assert "checkpointing.load_last_state=True" in launch_line(stubs[1])
@@ -228,3 +192,4 @@ def test_the_short_requirements_are_the_full_environments_pins():
     short, full = pins("requirements-pretraining.txt"), pins("requirements.txt")
     assert {"torch", "zarr", "accelerate", "hydra-core", "transformers", "huggingface-hub"} <= set(short)
     assert {k: full.get(k) for k in short} == short
+    assert short["torch"] == full["torchaudio"] == "2.10.0"   # the baseline's torch, built for CUDA 12.6

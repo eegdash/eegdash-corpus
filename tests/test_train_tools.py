@@ -1,4 +1,4 @@
-"""Training job helpers: log parsing / epoch estimate, loss plot, sbatch syntax, Hydra override names."""
+"""Training job helpers: log parsing / epoch estimate, loss plot, Hydra override names."""
 
 import csv
 import subprocess
@@ -50,11 +50,11 @@ def test_plot_loss(tmp_path, scripts_on_path):
 
 
 def test_train_overrides_are_valid_hydra_keys(reve_src, tmp_path):
-    """Every override used in train_reve.sbatch must exist in REVE's config (a typo would only fail on the GPU node)."""
+    """Every override used in train.sh must exist in REVE's config (a typo would only fail on the GPU node)."""
     overrides = ["encoder=small", "trainer.lr=0.00024", "data.path=/x", "data.subset=all", "data.loader.num_workers=8", "data.loader.prefetch_factor=4",
                  "trainer.epochs=10", "trainer.batch_size=300", "trainer.n_nodes=1", "checkpointing.path=/x",
                  "checkpointing.load_last_state=False", "name=v0", f"hydra.run.dir={tmp_path}", "mode=train",
-                 # the W&B block train_reve.sbatch adds when WANDB_ENTITY is set
+                 # the W&B overrides of the paper's cluster jobs (wandb.*)
                  "wandb.log=True", "wandb.offline=True", "wandb.path=/x/wandb", "wandb.entity=someone",
                  "wandb.project=reve-retrain", "wandb.comment=v0", "seed=1"]   # SEED knob -> seed (patch 10)
     r = subprocess.run([sys.executable, str(reve_src / "train.py"), "--cfg", "job", *overrides],

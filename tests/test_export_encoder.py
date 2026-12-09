@@ -87,7 +87,7 @@ def test_model_card_names_licence_hash_and_run(scripts_on_path):
     card = model_card("example-org/reve-base-run3", sha, run="base-run3", epoch="final", arch=dict(embed_dim=512, depth=22, heads=8))
     assert len(card) >= 200 and card.startswith("---\nlicense: cc-by-nc-sa-4.0\nlibrary_name: braindecode\n")
     assert sha in card and "base-run3" in card and "REVE.from_pretrained(\"example-org/reve-base-run3\")" in card
-    assert "eegdash-corpus-v0" in card and "- eeg" in card
+    assert "eegdash-corpus-reve-v0" in card and "- eeg" in card
     assert "license: mit" in model_card("x/y", sha, license="mit", note="custom note")
     assert "custom note" in model_card("x/y", sha, note="custom note")
 

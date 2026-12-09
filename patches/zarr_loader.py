@@ -2,8 +2,8 @@
 
 # ---- PATCH 8 (appended by replicating-reve apply_patches.sh): train from the published Zarr corpus -------------------
 # A data.path ending in .zarr selects this path; a memmap layout still goes through the code above, unchanged.
-# Store (eegdash_to_reve.py --format zarr, merged by merge_parts.py): one group per bucket (all sessions sharing one
-# channel set) holding data (N, 2000, C) = the training samples REVE cuts from that bucket, session (N,), stats (S, 2, C)
+# Store (EEGDash's converter, python -m eegdash.corpus convert and merge): one group per bucket (all sessions sharing
+# one channel set) holding data (N, 2000, C) = the training samples REVE cuts from that bucket, session (N,), stats (S, 2, C)
 # and positions (C, 3). Keys keep REVE's "bucket_-_session_-_offset" form with offset = the sample's row, so
 # EEGDataset.__getitem__ (normalisation, clipping, masking) runs unchanged; only the file handling differs.
 

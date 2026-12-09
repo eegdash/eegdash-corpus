@@ -5,12 +5,13 @@ file sizes match the CSVs, compute_group_segments runs, EEGDataset returns windo
 builds batches. Exit code 0 = OK.
 
   REVE_EEG=~/GitHub/reve_eeg python check_layout.py $CONVROOT/memmap
-  REVE_EEG=~/GitHub/reve_eeg python check_layout.py <dir>/eegdash-corpus-v0.zarr [--compare <memmap layout>] [--bench 2000]   # or -v1, reve-public-nc
+  REVE_EEG=~/GitHub/reve_eeg python check_layout.py <dir>/eegdash-corpus-reve-v0.zarr [--compare <memmap layout>] [--bench 2000]
 
-A path ending in .zarr is read through patch 8 (ZarrEEGDataset). --compare checks every item of the store against
-the memmap layout converted from the same shards: same channel groups, bit-identical normalised samples and
-positions. --bench times N items read in random order through a DataLoader (block masking included, --workers
-processes), for both paths when --compare is given: whether Zarr reads keep up with the GPUs.
+A path ending in .zarr is checked with EEGDash's store checks (eegdash.corpus_merge.zarr_problems), then read
+through patch 8 (ZarrEEGDataset). --compare checks every item of the store against the memmap layout of the same
+sessions: same channel groups, bit-identical normalised samples and positions. --bench times N items read in random
+order through a DataLoader (block masking included, --workers processes), for both paths when --compare is given:
+whether Zarr reads keep up with the GPUs.
 """
 
 from __future__ import annotations
@@ -103,8 +104,8 @@ def zarr_dataset(store: Path, dl=None, **kw):
 
 
 def check_zarr(store: Path, batch_size: int = 300, n_batches: int = 1, dl=None) -> dict:
-    """The store's buckets pass the merge checks and REVE's sampler builds finite, clipped batches from it."""
-    from merge_parts import zarr_problems
+    """The store's buckets pass EEGDash's merge checks and REVE's sampler builds finite, clipped batches from it."""
+    from eegdash.corpus_merge import zarr_problems
     from torch.utils.data import DataLoader
 
     dl = dl or reve_data_loading()
@@ -158,10 +159,9 @@ def main():
     ap.add_argument("--n-batches", type=int, default=1)
     ap.add_argument("--compare", default=None, help="Zarr store only: the memmap layout converted from the same shards")
     ap.add_argument("--bench", type=int, default=0, help="time this many random-order items (0 = off)")
-    ap.add_argument("--workers", type=int, default=8, help="DataLoader workers for --bench (train_reve.sbatch: 8)")
+    ap.add_argument("--workers", type=int, default=8, help="DataLoader workers for --bench (train.sh: 8)")
     a = ap.parse_args()
     add_reve_src(a.reve_eeg)
-    sys.path.insert(0, str(Path(__file__).resolve().parent))   # merge_parts, for the store checks
     layout = Path(a.layout)
     is_zarr = layout.suffix == ".zarr"
     info = check_zarr(layout, a.batch_size, a.n_batches) if is_zarr else check_layout(layout, a.batch_size, a.n_batches)
