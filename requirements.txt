@@ -15,7 +15,7 @@
 # checkout and never pip-installed: its pyproject would replace torch.
 
 # PyTorch, from its CUDA 12.6 index
-torch==2.10.0+cu126
+torch==2.13.0
 torchaudio==2.10.0+cu126
 
 # REVE's training code (reve_eeg/src) and its logging
