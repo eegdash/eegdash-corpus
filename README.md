@@ -117,6 +117,32 @@ The released model's scores are the OpenEEGBench leaderboard's; CHB-MIT, which t
 the released weights run through the same scoring. The paper's two runs on eegdash-corpus-v0 averaged 0.331 (probe)
 and 0.273 (fine-tune).
 
+### Pretraining with braindecode and EEGDash (in development)
+
+`training/` pretrains REVE with braindecode and EEGDash alone, without reve_eeg, its patches or Hydra:
+
+| module | content |
+|---|---|
+| `training/data.py` | the store through EEGDash's reader, REVE's block masks per window, batches of one channel count per process (braindecode's `GroupedBatchSampler`) |
+| `training/mae.py` | REVE's masked-autoencoder objective on braindecode's `REVE` encoder |
+| `training/optim.py` | StableAdamW (torch-optimi) and reve_eeg's trapezoid learning-rate schedule |
+| `training/train.py` | the loop under Accelerate: mixed precision, clipping, a state per epoch, resume, the encoder exported |
+| `configs/reve-base.yaml` | the settings of `train.sh`'s runs; any key is overridden on the command line as `key=value` |
+
+```bash
+pip install -r requirements-training.txt --extra-index-url https://download.pytorch.org/whl/cu126
+accelerate launch -m training.train --config configs/reve-base.yaml data.path=<store>.zarr run=<name> out=<dir> seed=1
+```
+
+The same command continues a run after its last saved epoch. `<out>/<run>/` holds `loss.csv` (epoch, step, loss and
+learning rate, one row per step; `scripts/plot_loss.py` reads it), `states/epoch_<k>` (the last 5 epochs' states),
+`encoder/` (loads with braindecode's `REVE.from_pretrained`) and `encoder.pth` (reve_eeg's layout). The checks
+against the patched reve_eeg route pass on CPU: masks, batches and the store's items (E1–E3,
+`tests/test_training_data.py`), the loss and gradients (E4, `tests/test_training_mae.py`), the optimiser and schedule
+(E5, `tests/test_training_optim.py`), the export both ways (E7, `tests/test_training_loop.py`). Until a short run on
+GPUs matches the current route, `train.sh`, `pretrain.sh` and `patches/` stay the route of the paper (tag `paper-v2`)
+and of the baseline above.
+
 ## 2. Settings of the scripts
 
 Every setting is an environment variable written before the command, as `DATA` and `CKPT` are above; `download.sh`
@@ -189,14 +215,16 @@ snapshots), `run/loss.csv` (one row per epoch) and `states/$RUN/` (the states to
 | `scripts/check_layout.py` | runs EEGDash's store checks, then loads the store with reve_eeg's own data-loading code and pulls training batches: the test that a store is what `train.py` reads |
 | `scripts/export_encoder.py` | converts reve_eeg's `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot) into braindecode's REVE state dict; needs braindecode, which the full `requirements.txt` environment has and `requirements-pretraining.txt` leaves out |
 | `scripts/run_openeegbench.py` | scores one set of weights on OpenEEGBench (`run`), tabulates the results (`summarize`, `compare`, strategies named probe and fine-tune), checks and stages the task datasets (`cache`, `stage`) and merges a label scored on two machines (`merge`) |
-| `scripts/plot_loss.py`, `scripts/estimate_epochs.py` | read the trainer's log: the loss per epoch and per iteration; how many epochs fit in a time budget |
+| `scripts/plot_loss.py`, `scripts/estimate_epochs.py` | read the trainer's log: the loss per epoch and per iteration (from `training/`'s per-step `loss.csv` alone); how many epochs fit in a time budget |
 | `patches/` | the changes to reve_eeg's trainer: `PATCHES.md` (what each edit does and why), `apply_patches.sh` (applies them), `zarr_loader.py` (the Zarr reader, patch 8) |
 | `download.sh` | downloads the store and its tables through EEGDash once the datasets' licences are accepted; run it in EEGDash's environment (Quick start, step 1) |
 | `pretrain.sh` | pretrains REVE-Base on the store, on one machine or several: checks the patched reve_eeg checkout, counts the GPUs, resumes a run that saved a state, then calls `train.sh` |
 | `train.sh` | launches reve_eeg's `src/train.py` on the store with the baseline's settings; its header lists every setting |
-| `tests/` | pytest suite for the scripts, the patches and the loader |
+| `training/`, `configs/reve-base.yaml` | pretraining with braindecode and EEGDash alone, in development ([Quick start](#1-quick-start-pretrain-reve-on-the-corpus)) |
+| `tests/` | pytest suite for the scripts, the patches, the loader and `training/` |
 | `CITATION.bib` | the corpus, REVE, and each of the 78 datasets keyed by its dataset id |
 | `requirements-pretraining.txt` | the short list `pretrain.sh` needs, at the versions `requirements.txt` pins |
+| `requirements-training.txt` | the short list `training/` needs: those pins, torch-optimi, and braindecode and EEGDash at development commits |
 | `requirements.txt` | the Python environment of the baseline's training and scoring, with mne-bids 0.21.0 and EEGDash `3f8e689e` updated since |
 | `NOTICE` | the licence of the reve_eeg lines quoted in `patches/` and `tests/test_patches.py` |
 

@@ -184,12 +184,20 @@ def test_neither_script_is_tied_to_a_scheduler_or_a_site():
         assert not re.search(r"#SBATCH|\bsrun\b|\bsbatch\b|\bqsub\b|SLURM_|--account|--partition|/expanse|/work/hdd", text), name
 
 
-def test_the_short_requirements_are_the_full_environments_pins():
-    def pins(name: str) -> dict:
-        lines = [ln.strip() for ln in (REPO / name).read_text().splitlines() if "==" in ln and not ln.startswith("#")]
-        return {ln.split("==")[0].lower().replace("_", "-"): ln.split("==")[1].split("+")[0] for ln in lines}
+def pins(name: str) -> dict:
+    lines = [ln.strip() for ln in (REPO / name).read_text().splitlines() if "==" in ln and not ln.startswith("#")]
+    return {ln.split("==")[0].lower().replace("_", "-"): ln.split("==")[1].split("+")[0] for ln in lines}
 
+
+def test_the_short_requirements_are_the_full_environments_pins():
     short, full = pins("requirements-pretraining.txt"), pins("requirements.txt")
     assert {"torch", "zarr", "accelerate", "hydra-core", "transformers", "huggingface-hub"} <= set(short)
     assert {k: full.get(k) for k in short} == short
     assert short["torch"] == full["torchaudio"] == "2.10.0"   # the baseline's torch, built for CUDA 12.6
+
+
+def test_the_training_requirements_share_the_full_environments_pins():
+    """requirements-training.txt (the braindecode route): every package requirements.txt also pins at its version."""
+    short, full = pins("requirements-training.txt"), pins("requirements.txt")
+    assert {"torch", "accelerate", "torch-optimi", "zarr"} <= set(short)
+    assert {k: full[k] for k in short if k in full} == {k: v for k, v in short.items() if k in full}

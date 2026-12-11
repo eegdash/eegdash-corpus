@@ -1,0 +1,20 @@
+# requirements-training.txt: what the braindecode route (training/, in development) imports, and nothing else.
+# Python 3.11. No reve_eeg, no Hydra.
+#
+#   pip install -r requirements-training.txt --extra-index-url https://download.pytorch.org/whl/cu126
+#
+# Every version shared with requirements.txt is the one it pins; torch-optimi and pyyaml, which it lacks, at the
+# versions the tests ran with. zarr is listed because EEGDash's store reader imports it without depending on it.
+torch==2.10.0+cu126
+accelerate==1.15.0
+torch-optimi==0.3.4
+pyyaml==6.0.3
+zarr==3.1.6
+numpy==2.4.6
+
+# braindecode with REVE's block masks (braindecode#1915, not yet merged); replace with the braindecode release that has it.
+braindecode @ git+https://github.com/kubershahi/braindecode.git@aa768d0e33d3880a5364e3cc0334e0b531c6d99c
+
+# TODO: EEGDash with the store reader ZarrCorpusMetadata.dataset (not yet pushed); pin its merge commit, then the release
+# that has it. No released EEGDash has it, so until then install EEGDash from a checkout with the reader.
+# eegdash @ git+https://github.com/eegdash/EEGDash.git@<PR A merge>

@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-if str(SCRIPTS) not in sys.path:  # tests import the scripts as modules
-    sys.path.insert(0, str(SCRIPTS))
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+for d in (SCRIPTS, ROOT):  # tests import the scripts as modules, and the training package
+    if str(d) not in sys.path:
+        sys.path.insert(0, str(d))
 
 
 def reve_eeg_dir() -> Path | None:

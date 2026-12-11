@@ -1,0 +1,76 @@
+# REVE-Base pretraining on an EEGDash Zarr store: the settings of train.sh's runs (patched reve_eeg 06a7059).
+# python -m training.train --config configs/reve-base.yaml data.path=<store>.zarr run=<name> out=<dir> seed=<n>
+# Where train.sh and reve_eeg's Hydra configs (src/configs/) differ, train.sh wins, said on the line.
+
+data:
+  path: null                 # required: the .zarr store
+  licences: null             # keep these SPDX licences only (null: all)
+  datasets: null             # keep these dataset ids only (null: all)
+  exclude: []                # leave these dataset ids out (train.sh EXCLUDE_DATASETS, patch 8)
+  sd_floor: 1.0e-6           # a channel with session SD at most this reads 0 (reve_eeg's epsilon rule)
+  clip: 15.0                 # preprocessing/default.yaml clip
+  tokens: 4800               # channel-windows per batch per process: 4800 // C windows (16 x trainer.batch_size 300)
+  min_chans: 7               # channel counts <= 6 are skipped, as GroupedSampler does
+  num_workers: 8             # train.sh WORKERS (reve_eeg: min(16, cpu_count))
+  prefetch_factor: 4         # train.sh (reve_eeg: 3)
+  pin_memory: true
+
+masking:                     # preprocessing/default.yaml, in reve_block_masks' names
+  mask_ratio: 0.55
+  radius: 0.03               # metres
+  block_patches: 3
+  dropout_ratio: 0.1
+  dropout_radius: 0.04       # metres
+
+model:
+  encoder:                   # encoder/base.yaml, as braindecode REVE arguments; headless
+    n_outputs: null
+    n_chans: 19              # nominal: the head is absent and positions come with each batch
+    n_times: 2000
+    sfreq: 200
+    embed_dim: 512
+    depth: 22
+    heads: 8
+    head_dim: 64
+    mlp_dim_ratio: 2.66
+    use_geglu: true
+    freqs: 4
+    patch_size: 200
+    patch_overlap: 20
+  decoder:                   # decoder/base.yaml, as ReveMAE arguments
+    decoder_embed_dim: 512
+    decoder_depth: 4
+    decoder_heads: 8
+    decoder_head_dim: 64
+    decoder_mlp_dim_ratio: 2.66
+
+mae:                         # ReveMAE arguments
+  secondary_loss_weight: 0.1 # config_train.yaml token_avg_lambda (token_avg: True)
+  secondary_mlp_ratio: 4     # models/mae.py cls_to_pixels
+  position_noise: 0.0025     # encoder/base.yaml noise_ratio, metres
+  init_std: 0.02             # utils/initialization.py
+  init_cutoff_factor: 3.0
+
+optimizer:                   # optimizer/stable_adamw.yaml
+  lr: 2.4e-4                 # the peak; train.sh LR (reve_eeg trainer.lr: 1e-3)
+  weight_decay: 0.01
+  betas: [0.9, 0.95]         # train.sh BETAS (reve_eeg: [0.92, 0.999])
+  eps: 1.0e-9
+
+scheduler:                   # scheduler/trapezoid.yaml, one cycle per epoch; the plateau is the rest (0.8)
+  warmup: 0.1
+  cooldown: 0.1
+  start_lr: 1.0e-5           # 1e-6 (end_lr) after the first epoch
+  end_lr: 1.0e-6
+
+trainer:
+  epochs: 17                 # train.sh EPOCHS (reve_eeg: 200)
+  mixed_precision: fp16      # train.sh MIXED_PRECISION (V100); bf16 on A100/H100
+  grad_clip_norm: 5.0        # config_train.yaml
+  log_every: 100             # print the loss every N steps (patch 6)
+  encoder_every: 5           # encoder snapshot every N epochs, 0 = off (train.sh REVE_ENCODER_EVERY, patch 7)
+  keep_states: 5             # epoch states kept (checkpointing.max_states)
+
+seed: null                   # required, as train.sh's SEED (pretrain.sh's default 1; reve_eeg's 42 was never applied)
+run: null                    # required: run name
+out: null                    # required: the run's files go to <out>/<run>/
