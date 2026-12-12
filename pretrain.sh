@@ -1,6 +1,6 @@
 #!/bin/bash
 # Pretrain REVE-Base from scratch on eegdash-corpus-reve-v0 with the baseline's settings (17 epochs, peak learning rate
-# 2.4e-4, global batch 300, betas 0.9 and 0.95; the first three are the paper's too), with REVE's own trainer (reve_eeg) patched to read the Zarr store.
+# 2.4e-4, global batch 300 (REVE's term; 16 x 300 / channels samples per GPU), betas 0.9 and 0.95; the first three are the paper's too), with REVE's own trainer (reve_eeg) patched to read the Zarr store.
 #
 #   DATA=/data/eegdash-corpus-reve-v0/eegdash-corpus-reve-v0.zarr CKPT=/ckpt/reve-base-reve-v0 bash pretrain.sh
 #
