@@ -12,9 +12,8 @@ pyyaml==6.0.3
 zarr==3.1.6
 numpy==2.4.6
 
-# braindecode with REVE's block masks (braindecode#1915, not yet merged); replace with the braindecode release that has it.
-braindecode @ git+https://github.com/kubershahi/braindecode.git@aa768d0e33d3880a5364e3cc0334e0b531c6d99c
+# braindecode with REVE's block masks (braindecode#1915, merged); replace with the first release that has it.
+braindecode @ git+https://github.com/braindecode/braindecode.git@ad5b7a829228a18283c007470e50e943bf3dcd98
 
-# TODO: EEGDash with the store reader ZarrCorpusMetadata.dataset (not yet pushed); pin its merge commit, then the release
-# that has it. No released EEGDash has it, so until then install EEGDash from a checkout with the reader.
-# eegdash @ git+https://github.com/eegdash/EEGDash.git@<PR A merge>
+# EEGDash with the store reader ZarrCorpusMetadata.dataset (EEGDash#555, merged); replace with the first release that has it.
+eegdash @ git+https://github.com/eegdash/EEGDash.git@892f75ff27993f46ab74d43fdf6a460565976ebf

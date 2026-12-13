@@ -7,7 +7,7 @@ data:
   licences: null             # keep these SPDX licences only (null: all)
   datasets: null             # keep these dataset ids only (null: all)
   exclude: []                # leave these dataset ids out (train.sh EXCLUDE_DATASETS, patch 8)
-  sd_floor: 1.0e-6           # a channel with session SD at most this reads 0 (reve_eeg's epsilon rule)
+  sd_floor: 1.0e-6           # a channel with session SD at most this reads 0 (reve_eeg: x / (SD + 1e-10))
   clip: 15.0                 # preprocessing/default.yaml clip
   tokens: 4800               # channel-windows per batch per process: 4800 // C windows (16 x trainer.batch_size 300)
   min_chans: 7               # channel counts <= 6 are skipped, as GroupedSampler does
