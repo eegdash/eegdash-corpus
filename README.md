@@ -35,8 +35,9 @@ with EEGDash's own converter, with these changes:
 | 30 sessions of `ds003690` | two cerebellar electrodes' positions moved by 4 and 8 mm |
 | net | samples 5,045,111 → 4,966,388, hours 14,074.7 → 13,853.6, subjects 7,272 → 7,268 |
 
-v0 (Hugging Face `EEGDash/eegdash-corpus-v0`, tag `v1.0`) is the corpus the paper released; its code and records are
-at this repository's tag [`paper-v2`](https://github.com/eegdash/eegdash-corpus/tree/paper-v2).
+v0 is the corpus the paper released (Hugging Face `EEGDash/eegdash-corpus-v0`, tag `v1.0`); superseded by this corpus,
+its store was removed from Hugging Face on 2026-12-15, where only its card and citation remain. Its code and records
+are at this repository's tag [`paper-v2`](https://github.com/eegdash/eegdash-corpus/tree/paper-v2).
 
 ## 1. Quick start: pretrain REVE on the corpus
 
