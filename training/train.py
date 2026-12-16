@@ -13,7 +13,8 @@ Differences from reve_eeg, one per line:
 - YAML with dotted key=value overrides, no Hydra; resume is automatic, from states/epoch_<k> (no `last` copy, no REVE_START_EPOCH).
 - loss.csv has rank 0's loss of every step and the rate the step used, not one moving average per epoch (patch 3).
 - the same seed draws other initial weights than reve_eeg (another draw order): seed=1 does not repeat a SEED=1 run.
-- the loss is printed every trainer.log_every steps (patch 6), with no Weights & Biases.
+- the loss is printed every trainer.log_every steps (patch 6); Weights & Biases is off unless wandb.enabled=true, then
+  logs reve_eeg's keys at the same steps, lr the rate the step used (reve_eeg's: the next step's).
 - each encoder export is also a braindecode save_pretrained directory.
 - the loader is not prepared by Accelerate (training/data.py shards it), so a resume on one process shuffles as the
   uninterrupted run (reve_eeg's: Accelerate's loader reset its sampler's epoch).
@@ -68,19 +69,28 @@ def export(encoder, run_dir, name):
 
 def main(argv=None):
     cfg = load_config(sys.argv[1:] if argv is None else argv)
-    t = cfg["trainer"]
+    t, w = cfg["trainer"], cfg["wandb"]
+    if w["enabled"]:  # Accelerate only warns when wandb is missing, then logs nothing
+        try:
+            import wandb  # noqa: F401
+        except ImportError as e:
+            raise SystemExit("wandb.enabled=true needs wandb (pip install wandb) and a login (wandb login)") from e
     run_dir = Path(cfg["out"]) / cfg["run"]
     states, log = run_dir / "states", run_dir / "loss.csv"
 
     accelerator = Accelerator(mixed_precision=t["mixed_precision"] or "no",  # YAML reads no as false
                               step_scheduler_with_optimizer=False,
-                              kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(minutes=30))])
+                              kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(minutes=30))],
+                              log_with="wandb" if w["enabled"] else None)
     # Patch 10: Python, NumPy and torch per rank (masks, noise, dropout); DDP broadcasts rank 0's weights.
     set_seed(cfg["seed"] * 1000 + accelerator.process_index)
     accelerator.print(f"seed {cfg['seed']} (torch: seed * 1000 + rank)")
     if accelerator.is_main_process:
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+    if w["enabled"]:  # rank 0 only
+        accelerator.init_trackers(w["project"], config=cfg, init_kwargs={"wandb": {
+            "entity": w["entity"], "name": w["name"], "id": w["id"], "resume": "allow", "dir": w["dir"], "mode": w["mode"]}})
 
     mae = ReveMAE(REVE(**cfg["model"]["encoder"]), **cfg["model"]["decoder"], **cfg["mae"])
     loader = build_loader(MaskedWindows(open_store(cfg), cfg), cfg, seed=cfg["seed"],
@@ -105,7 +115,7 @@ def main(argv=None):
     mae.train()
     for epoch in range(first, t["epochs"]):
         loader.batch_sampler.set_epoch(epoch)  # patch 10: the order of (seed, epoch) alone, so a resume shuffles alike
-        rows, start = [], time.time()
+        rows, start, ema = [], time.time(), None
         for step, batch in enumerate(loader):
             optimizer.zero_grad()
             loss = mae(*(v.to(accelerator.device) for v in batch))  # x, pos, masked, unmasked
@@ -115,9 +125,13 @@ def main(argv=None):
             lr = optimizer.param_groups[0]["lr"]
             scheduler.step()
             rows.append((epoch, step, loss.item(), lr))
+            ema = rows[-1][2] if ema is None else 0.95 * ema + 0.05 * rows[-1][2]  # reve_eeg's loss_ema, per epoch
             if step % t["log_every"] == 0:
                 accelerator.print(f"epoch {epoch} step {step}/{steps} loss {rows[-1][2]:.4f} lr {lr:.3g} "
                                   f"{time.time() - start:.0f} s")
+                if w["enabled"]:  # reve_eeg's keys (patch 6); Accelerate logs on rank 0 only
+                    accelerator.log({"epoch": epoch + step / steps, "it": step, "loss": rows[-1][2], "loss_ema": ema,
+                                     "lr": lr})
 
         accelerator.save_state(states / f"epoch_{epoch}")
         if not torch.backends.mps.is_available():  # its barrier fails where MPS exists (macOS); runs on CUDA and Linux

@@ -143,6 +143,10 @@ against the patched reve_eeg route pass on CPU: masks, batches and the store's i
 GPUs matches the current route, `train.sh`, `pretrain.sh` and `patches/` stay the route of the paper (tag `paper-v2`)
 and of the baseline above.
 
+Weights & Biases is off by default. To log reve_eeg's keys (epoch, it, loss, loss_ema, lr every `trainer.log_every`
+steps), `pip install wandb==0.30.0`, `wandb login`, and add `wandb.enabled=true wandb.project=<project>` (also
+`wandb.entity`, `wandb.name`, `wandb.id` to resume the same W&B run, `wandb.mode=offline`, `wandb.dir`).
+
 ## 2. Settings of the scripts
 
 Every setting is an environment variable written before the command, as `DATA` and `CKPT` are above; `download.sh`

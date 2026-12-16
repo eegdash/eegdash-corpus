@@ -71,6 +71,15 @@ trainer:
   encoder_every: 5           # encoder snapshot every N epochs, 0 = off (train.sh REVE_ENCODER_EVERY, patch 7)
   keep_states: 5             # epoch states kept (checkpointing.max_states)
 
+wandb:                       # Weights & Biases, off by default; optional dependency (pip install wandb==0.30.0), login yours (wandb login)
+  enabled: false             # true logs reve_eeg's keys (epoch, it, loss, loss_ema, lr) every trainer.log_every steps, rank 0
+  project: null              # wandb.init arguments; null: wandb's default or its WANDB_* environment variable
+  entity: null
+  name: null
+  id: null                   # a fixed id lets a resumed launch continue the same W&B run (resume: allow)
+  mode: online               # online or offline (wandb sync later)
+  dir: null
+
 seed: null                   # required, as train.sh's SEED (pretrain.sh's default 1; reve_eeg's 42 was never applied)
 run: null                    # required: run name
 out: null                    # required: the run's files go to <out>/<run>/

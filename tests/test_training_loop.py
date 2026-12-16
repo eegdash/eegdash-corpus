@@ -98,6 +98,33 @@ def test_resume_repeats_the_uninterrupted_epoch(two_epochs, store, tmp_path):
         train(store, out, "trainer.epochs=3", "optimizer.lr=1e-3")  # patch 9b: another peak is refused
 
 
+def test_wandb_off_by_default_and_on_logs_reve_eeg_keys(store, tmp_path, monkeypatch):
+    """Off: no tracker, no log, no wandb import. On (wandb stubbed): reve_eeg's keys every trainer.log_every steps, the
+    loss and lr of loss.csv, the moving average restarted each epoch."""
+    from types import ModuleType
+
+    from accelerate import Accelerator
+
+    calls = []
+    monkeypatch.setattr(Accelerator, "init_trackers", lambda self, project, config, init_kwargs: calls.append(
+        (project, config["wandb"], init_kwargs)))
+    monkeypatch.setattr(Accelerator, "log", lambda self, values: calls.append(values))
+    assert yaml.safe_load((ROOT / "configs/reve-base.yaml").read_text())["wandb"]["enabled"] is False
+    train(store, tmp_path / "off", "trainer.epochs=1")
+    assert calls == [] and "wandb" not in sys.modules
+    monkeypatch.setitem(sys.modules, "wandb", ModuleType("wandb"))
+    run = train(store, tmp_path / "on", "wandb.enabled=true", "wandb.project=p", "wandb.id=reve-x", "trainer.log_every=4")
+    project, w, kwargs = calls.pop(0)
+    assert (project, w["id"]) == ("p", "reve-x") and kwargs == {"wandb": {
+        "entity": None, "name": None, "id": "reve-x", "resume": "allow", "dir": None, "mode": "online"}}
+    expected = []
+    for e, s, loss, lr in rows(run):
+        ema = loss if s == 0 else 0.95 * ema + 0.05 * loss
+        if s % 4 == 0:
+            expected.append({"epoch": e + s / 9, "it": s, "loss": loss, "loss_ema": ema, "lr": lr})
+    assert len(expected) == 6 and calls == expected  # steps 0, 4, 8 of each epoch; loss.csv holds repr floats
+
+
 def test_exported_encoder_loads_in_braindecode_and_reve_eeg(two_epochs, reve_src):
     from types import SimpleNamespace as NS
 
