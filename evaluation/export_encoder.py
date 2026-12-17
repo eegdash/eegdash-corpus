@@ -11,9 +11,9 @@ This script verifies that instead of assuming it.
 The model size (embed dim, depth, heads) is read off the state dict, so Small (depth 4) and Base (depth 22)
 exports need no flags; --embed-dim/--depth/--heads override the inference.
 
-  python scripts/export_encoder.py --encoder runs/reve-base-reve-v0-run1/encoder.pth --out runs/reve-base-reve-v0-run1/reve_braindecode.pth
-  python scripts/export_encoder.py --random-init --depth 4 --out random_init_small.pth     # untrained floor, same format
-  python scripts/export_encoder.py --encoder encoder.pth --out reve_braindecode.pth --push-to-hub <user>/reve-base-run3 \
+  python evaluation/export_encoder.py --encoder runs/reve-base-reve-v0-run1/encoder.pth --out runs/reve-base-reve-v0-run1/reve_braindecode.pth
+  python evaluation/export_encoder.py --random-init --depth 4 --out random_init_small.pth     # untrained floor, same format
+  python evaluation/export_encoder.py --encoder encoder.pth --out reve_braindecode.pth --push-to-hub <user>/reve-base-run3 \
          --run base-run3 --epoch final --verify     # also publish it (private) with a model card; --verify reloads it from the Hub
 
 --push-to-hub writes config.json + weights with braindecode's PyTorchModelHubMixin.push_to_hub (private repo), then
@@ -88,6 +88,7 @@ def main():
         raise SystemExit("--push-to-hub publishes trained weights; not with --random-init")
     if a.verify and not a.push_to_hub:
         raise SystemExit("--verify checks a --push-to-hub upload; give both")
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     from braindecode.models import REVE
     if a.random_init:
         torch.manual_seed(0)

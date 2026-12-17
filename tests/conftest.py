@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
-for d in (SCRIPTS, ROOT):  # tests import the scripts as modules, and the training package
+SCRIPTS, EVALUATION = ROOT / "scripts", ROOT / "evaluation"
+for d in (SCRIPTS, EVALUATION, ROOT):  # tests import the scripts as modules, and the training package
     if str(d) not in sys.path:
         sys.path.insert(0, str(d))
 

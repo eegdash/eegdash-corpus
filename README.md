@@ -217,8 +217,8 @@ snapshots), `run/loss.csv` (one row per epoch) and `states/$RUN/` (the states to
 |---|---|
 | `corpus/` | `eegdash-corpus-reve-v0.csv`: the 78 datasets (ids, paradigm, archive, subjects, sessions, hours, channels, native rate, licence); `LICENSES.csv`: one row per dataset with its licence, licence URL, authors, source DOI, hours, subjects and buckets; `excluded-datasets.csv`: the 12 datasets their rights keep out of eegdash-corpus-v0 and -reve-v0; `reve-corpus.csv`: every dataset of REVE's own pretraining corpus and release card, with whether it is in eegdash-corpus-v0 and in -reve-v0 |
 | `scripts/check_layout.py` | runs EEGDash's store checks, then loads the store with reve_eeg's own data-loading code and pulls training batches: the test that a store is what `train.py` reads |
-| `scripts/export_encoder.py` | converts reve_eeg's `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot) into braindecode's REVE state dict; needs braindecode, which the full `requirements.txt` environment has and `requirements-pretraining.txt` leaves out |
-| `scripts/run_openeegbench.py` | scores one set of weights on OpenEEGBench (`run`), tabulates the results (`summarize`, `compare`, strategies named probe and fine-tune), checks and stages the task datasets (`cache`, `stage`) and merges a label scored on two machines (`merge`) |
+| `evaluation/export_encoder.py` | converts an `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot), reve_eeg's or `training/`'s, into braindecode's REVE state dict; needs braindecode, which the full `requirements.txt` environment has and `requirements-pretraining.txt` leaves out |
+| `evaluation/run_openeegbench.py` | scores one set of weights on OpenEEGBench (`run`), tabulates the results (`summarize`, `compare`, strategies named probe and fine-tune), checks and stages the task datasets (`cache`, `stage`) and merges a label scored on two machines (`merge`; `--same-encoder` for two exports of one encoder) |
 | `scripts/plot_loss.py`, `scripts/estimate_epochs.py` | read the trainer's log: the loss per epoch and per iteration (from `training/`'s per-step `loss.csv` alone); how many epochs fit in a time budget |
 | `patches/` | the changes to reve_eeg's trainer: `PATCHES.md` (what each edit does and why), `apply_patches.sh` (applies them), `zarr_loader.py` (the Zarr reader, patch 8) |
 | `download.sh` | downloads the store and its tables through EEGDash once the datasets' licences are accepted; run it in EEGDash's environment (Quick start, step 1) |
@@ -330,17 +330,18 @@ bash patches/apply_patches.sh $REVE_EEG
 DATA=$DATA RUN=reve-base-reve-v0-run1 CKPT=$CKPTROOT/reve-base-reve-v0-run1 SEED=1 NPROC=4 REVE_EEG=$REVE_EEG bash train.sh
 ```
 
-Then export the encoder to braindecode's format and score it on the seven OpenEEGBench tasks reported above (the
-eighth public task, ISRUC sleep staging, is left out: the corpus holds no sleep recordings):
+Then export the encoder to braindecode's format and score it on the seven OpenEEGBench tasks reported above, the
+standard check (the eighth public task, ISRUC sleep staging, is left out: the corpus holds no sleep recordings). TUAB and
+TUEV are restricted (Temple University Hospital data) and are not covered by this repository's scoring.
 
 ```bash
-python scripts/export_encoder.py --encoder $CKPTROOT/reve-base-reve-v0-run1/run/encoder.pth \
+python evaluation/export_encoder.py --encoder $CKPTROOT/reve-base-reve-v0-run1/run/encoder.pth \
     --out $CKPTROOT/reve-base-reve-v0-run1/export/reve_braindecode_epfinal.pth
-python scripts/run_openeegbench.py run --label reve-base-reve-v0-run1-epfinal \
+python evaluation/run_openeegbench.py run --label reve-base-reve-v0-run1-epfinal \
     --checkpoint $CKPTROOT/reve-base-reve-v0-run1/export/reve_braindecode_epfinal.pth \
     --datasets bcic2a physionet bcic2020_3 faced mdd_mumtaz2016 arithmetic_zyma2019 chbmit \
     --out $OUTROOT/evals/openeegbench
-python scripts/run_openeegbench.py summarize $OUTROOT/evals/openeegbench
+python evaluation/run_openeegbench.py summarize $OUTROOT/evals/openeegbench
 ```
 
 ## 8. Environment

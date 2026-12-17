@@ -11,23 +11,25 @@
              the GPU (a slow HDD file system: 15 min per epoch of Mumtaz, 40 times the cell times on local disk)
   merge      upsert the rows of a label's CSV scored on another cluster into this cluster's copy (same weights, cell by cell)
 
-  python scripts/run_openeegbench.py run --label reve-base-retested --hub-repo brain-bzh/reve-base --out results/evals/openeegbench
-  python scripts/run_openeegbench.py run --label reve-small-run1-ep10 --checkpoint $CKPTROOT/small-run1/export/reve_braindecode_epfinal.pth \
+  python evaluation/run_openeegbench.py run --label reve-base-retested --hub-repo brain-bzh/reve-base --out results/evals/openeegbench
+  python evaluation/run_openeegbench.py run --label reve-small-run1-ep10 --checkpoint $CKPTROOT/small-run1/export/reve_braindecode_epfinal.pth \
          --out results/evals/openeegbench --cache $ARTROOT/oeb_cache
-  python scripts/run_openeegbench.py summarize results/evals/openeegbench --out results/evals/openeegbench/SUMMARY.md
-  python scripts/run_openeegbench.py compare   results/evals/openeegbench --out results/evals/openeegbench/COMPARE.md
-  HF_HUB_OFFLINE=0 python scripts/run_openeegbench.py cache --datasets bcic2a physionet bcic2020_3 faced mdd_mumtaz2016 arithmetic_zyma2019 chbmit [--hashes] [--fetch]
+  python evaluation/run_openeegbench.py summarize results/evals/openeegbench --out results/evals/openeegbench/SUMMARY.md
+  python evaluation/run_openeegbench.py compare   results/evals/openeegbench --out results/evals/openeegbench/COMPARE.md
+  HF_HUB_OFFLINE=0 python evaluation/run_openeegbench.py cache --datasets bcic2a physionet bcic2020_3 faced mdd_mumtaz2016 arithmetic_zyma2019 chbmit [--hashes] [--fetch]
              # login node (needs the network); exit 1 while any file is missing or wrong
-  python scripts/run_openeegbench.py stage --datasets quick faced chbmit --to <flash cache>/hub                    # once, onto fast shared storage
-  python scripts/run_openeegbench.py stage --datasets quick --from <flash cache>/hub --to <node-local disk>/hub
+  python evaluation/run_openeegbench.py stage --datasets quick faced chbmit --to <flash cache>/hub                    # once, onto fast shared storage
+  python evaluation/run_openeegbench.py stage --datasets quick --from <flash cache>/hub --to <node-local disk>/hub
              # in the job (a scoring job does this before its cells); files already there with the right size are skipped
-  python scripts/run_openeegbench.py run --label reve-small-run1-ep2 --checkpoint … --datasets arithmetic_zyma2019 --seeds 10
+  python evaluation/run_openeegbench.py run --label reve-small-run1-ep2 --checkpoint … --datasets arithmetic_zyma2019 --seeds 10
              # a top-up: only the new cells are computed (exca cache) and they are MERGED into the label's CSV
 
 One label = one set of weights. The label names the CSV, and a top-up merges into it cell by cell, so two checkpoints
 under one label overwrite each other silently — which is what happened to base-run1's epoch-5 scores on 2026-09-21.
 Every row therefore records a `weights` identity (Hub repo, or the SHA-256 of the exported state dict) and a merge
-across identities is refused. Label snapshots `reve-<run>-ep<k>`, never `reve-<model>-<corpus>-ep<k>`.
+across identities is refused; `run` then keeps its new rows beside the CSV in `<label>.<weights>.<job id>.rows` and prints
+the `merge --same-encoder` command for two exports of one encoder. Label snapshots `reve-<run>-ep<k>`, never
+`reve-<model>-<corpus>-ep<k>`.
 
 Backbone config = the package's own REVE preset (`default_configs.backbones.reve`: braindecode REVE, window z-score clipped
 at 15 SD, LoRA on the feed-forward Linears) with the weights swapped: `--hub-repo` (Hub) or `--checkpoint` (a braindecode
@@ -43,12 +45,13 @@ import glob
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
 
 # Hub datasets under braindecode/, ungated. ISRUC is 13 GB, CHB-MIT 4.7 GB, and BCIC-2020-3 is near chance for every model
-# on the board, so the large ones and FACED are not in the default set; the write-up rows run all eight (--datasets all)
+# on the board, so the large ones and FACED are not in the default set; the reported rows run seven (all but ISRUC)
 TASKS = {  # name -> (hf dataset id, number of classes, display name); the leaderboard's public tasks plus CHB-MIT, which it does not score
     "bcic2a": ("braindecode/bcic2a", 4, "BCIC-IV-2a"),
     "physionet": ("braindecode/physionet", 4, "PhysioNet-MI"),
@@ -116,6 +119,7 @@ def expand_tasks(datasets: list[str] | None) -> list[str]:
 def run(a) -> None:
     import open_eeg_bench as oeb
     from open_eeg_bench.default_configs.backbones import reve
+    from open_eeg_bench.experiment import run_many
 
     if bool(a.hub_repo) == bool(a.checkpoint):
         raise SystemExit("give exactly one of --hub-repo or --checkpoint")
@@ -124,24 +128,81 @@ def run(a) -> None:
     infra = {"folder": a.cache, "mode": INFRA_MODE}   # exca's cache: finished cells reused, failed ones recomputed on a re-run
     model_kwargs = model_kwargs_for(a.checkpoint, bb.model_kwargs)
     print(f"label {a.label}  weights {a.hub_repo or a.checkpoint}  model_kwargs {model_kwargs}  tasks {tasks}  strategies {a.strategies}  seeds {a.seeds}  device {a.device}")
-    df = oeb.benchmark(bb.model_cls, hub_repo=bb.hub_repo, checkpoint_path=bb.checkpoint_path, model_kwargs=model_kwargs,
-                       peft_target_modules=bb.peft_target_modules, peft_ff_modules=bb.peft_ff_modules,
-                       head_module_name=bb.head_module_name, normalization=bb.normalization,
-                       datasets=tasks, finetuning_strategies=a.strategies, n_seeds=a.seeds, infra=infra,
-                       max_workers=a.max_workers, device=a.device)
+    exps = oeb.benchmark(bb.model_cls, hub_repo=bb.hub_repo, checkpoint_path=bb.checkpoint_path, model_kwargs=model_kwargs,
+                         peft_target_modules=bb.peft_target_modules, peft_ff_modules=bb.peft_ff_modules,
+                         head_module_name=bb.head_module_name, normalization=bb.normalization,
+                         datasets=tasks, finetuning_strategies=a.strategies, n_seeds=a.seeds, infra=infra,
+                         device=a.device, only_return_configs=True)
+    # data-loading workers: the package reads in the training process (num_workers 0), one Zarr chunk file per window;
+    # num_workers is outside a cell's identity, so cached cells still match
+    exps = [e.infra.clone_obj({"training": {"num_workers": a.num_workers}}) for e in exps]
+    if a.num_workers:
+        loader_limits()
+    cleared = clear_failed(exps)
+    if cleared:
+        print(f"cleared {cleared} failed cell(s); they run again")
+    df = run_many(exps, max_workers=a.max_workers, collect_all=True)
     df = pd.DataFrame(df) if not isinstance(df, pd.DataFrame) else df
     df.insert(0, "label", a.label)
-    df.insert(1, "weights", weights_id(a.hub_repo, a.checkpoint))   # so a label can never silently cover two models
+    w = weights_id(a.hub_repo, a.checkpoint)
+    df.insert(1, "weights", w)   # so a label can never silently cover two models
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     p = out / f"{a.label}.csv"
-    df = merge_rows(pd.read_csv(p), df, force=a.force) if p.exists() else df
-    df.to_csv(p, index=False)
+    # the new rows first go to a side file, kept if the merge is refused (a second export of the same encoder has
+    # another hash: its scores would be lost). Not *.csv, so summarize and compare never read it as a label
+    side = out / f"{a.label}.{w.split(':', 1)[-1].replace('/', '-')}.{os.environ.get('SLURM_JOB_ID', os.getpid())}.rows"
+    df.to_csv(side, index=False)
+    with locked(p):   # parallel jobs of one label (one task or strategy each) finish into the same CSV
+        try:
+            df = merge_rows(pd.read_csv(p), df, force=a.force) if p.exists() else df
+        except SystemExit as e:
+            raise SystemExit(f"{e}\nthe new rows are kept in {side}; if both are exports of one encoder:\n"
+                             f"  python evaluation/run_openeegbench.py merge {p} {side} --same-encoder") from None
+        df.to_csv(p, index=False)
+    side.unlink()
     print(f"wrote {p} ({len(df)} rows)")
     if "test_balanced_accuracy" in df:
         print(df.groupby(["finetuning", "dataset"])["test_balanced_accuracy"].agg(["mean", "std", "count"]).round(3))
     failed = df[df.get("status", "completed") != "completed"] if "status" in df else df.iloc[0:0]
     if len(failed):
         print(f"WARNING: {len(failed)} experiment(s) not completed:\n{failed[['dataset', 'finetuning', 'seed'] + [c for c in ('status', 'exception') if c in failed]].to_string()}")
+
+
+@contextmanager
+def locked(path: Path):
+    """An exclusive lock beside `path` (`<path>.lock`) for the read-merge-write of a label's CSV."""
+    import fcntl
+
+    with open(f"{path}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def clear_failed(exps) -> int:
+    """Clear each failed cell so it runs again. exca's mode "retry" does not reach it here: without a cluster, job_array marks
+    its first task computed before reading the cache, so a failed first cell is reloaded as failed (a one-cell run
+    replayed its failure in 9 s)."""
+    failed = [e for e in exps if e.infra.status() == "failed"]
+    for e in failed:
+        e.infra.clear_job()
+    return len(failed)
+
+
+def loader_limits() -> None:
+    """Loader workers hand each batch back through a file descriptor by default, and a large task's first epoch ran past
+    the node's 4,096 open files ("Too many open files"). Share through the file system instead, and lift the soft limit
+    to the hard one."""
+    import resource
+
+    import torch.multiprocessing as mp
+
+    mp.set_sharing_strategy("file_system")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != hard:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
 
 KEY = ["dataset", "finetuning", "seed"]
@@ -456,6 +517,12 @@ def merge(a) -> None:
     into, new = pd.read_csv(a.into), pd.read_csv(a.csv)
     if "weights" in new and new["weights"].nunique() > 1:
         raise SystemExit(f"{a.csv} holds rows from {new['weights'].nunique()} sets of weights; a label names one")
+    if a.same_encoder:   # two exports of one checkpoint: the file hashes differ by the untrained head and PyTorch's serialization id
+        ids = into["weights"].dropna().unique() if "weights" in into else []
+        if len(ids) != 1:
+            raise SystemExit(f"--same-encoder needs exactly one weights identity in {a.into}, found {len(ids)}")
+        print(f"--same-encoder: {', '.join(new['weights'].dropna().unique())} recorded as {ids[0]}")
+        new["weights"] = ids[0]
     before = len(into)
     out = merge_rows(into, new, force=a.force)
     out.to_csv(a.into, index=False)
@@ -475,6 +542,8 @@ def main() -> None:
     r.add_argument("--seeds", type=int, default=3)
     r.add_argument("--device", default="cuda")
     r.add_argument("--max-workers", type=int, default=1, help="experiments in flight; 1 on a single GPU")
+    r.add_argument("--num-workers", type=int, default=max(0, len(os.sched_getaffinity(0)) - 2) if hasattr(os, "sched_getaffinity") else 0,
+                   help="data-loading worker processes per cell (default: the job's cores less two)")
     r.add_argument("--cache", default=os.path.expanduser("~/.cache/exca"), help="exca folder (finished cells are reused)")
     r.add_argument("--out", default="results/evals/openeegbench")
     r.set_defaults(fn=run)
@@ -502,6 +571,9 @@ def main() -> None:
     m.add_argument("into", help="the CSV that keeps the label (e.g. results/evals/openeegbench/<label>.csv)")
     m.add_argument("csv", help="the rows to merge in, cell by cell (dataset, strategy, seed)")
     m.add_argument("--force", action="store_true", help="merge even across weights identities (overwrites)")
+    m.add_argument("--same-encoder", action="store_true",
+                   help="the rows come from another export of the same checkpoint (every entry of the two files equal but the "
+                        "untrained final_layer and .data/serialization_id); they take the target's weights identity")
     m.set_defaults(fn=merge)
     a = ap.parse_args()
     a.fn(a)

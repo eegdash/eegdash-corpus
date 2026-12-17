@@ -40,7 +40,7 @@ REVE logs `loss`, `loss_ema`, `epoch`, `it` to Weights & Biases on **every** ite
 
 ## 7. Encoder snapshots every N epochs — `src/train.py`
 
-After the `loss.csv` row (main process only), every `REVE_ENCODER_EVERY` epochs (default 5; `train.sh` exports it) the encoder's state dict is saved as `encoder_epoch_<k>.pth` in the run directory (`checkpoints/<RUN>/run/`), skipping the final epoch which REVE already writes as `encoder.pth`. ~280 MB each for Base. Purpose: export an intermediate snapshot (`export_encoder.py`) and probe or benchmark it while training continues — pretraining has no validation loss (`train_no_val`), so a downstream probe is the only "is it learning something useful" signal. Not written into the epoch state dirs because REVE's rotation (`max_states: 5`) deletes those.
+After the `loss.csv` row (main process only), every `REVE_ENCODER_EVERY` epochs (default 5; `train.sh` exports it) the encoder's state dict is saved as `encoder_epoch_<k>.pth` in the run directory (`checkpoints/<RUN>/run/`), skipping the final epoch which REVE already writes as `encoder.pth`. ~280 MB each for Base. Purpose: export an intermediate snapshot (`evaluation/export_encoder.py`) and probe or benchmark it while training continues — pretraining has no validation loss (`train_no_val`), so a downstream probe is the only "is it learning something useful" signal. Not written into the epoch state dirs because REVE's rotation (`max_states: 5`) deletes those.
 
 ## 8. Train from the published Zarr corpus — `src/utils/data_loading.py`
 
