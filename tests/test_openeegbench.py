@@ -44,7 +44,7 @@ def test_chbmit_rows_render_and_the_leaderboard_shows_a_dash(tmp_path):
     for label, sub in pd.DataFrame(rows).groupby("label"):
         sub.to_csv(tmp_path / f"{label}.csv", index=False)
     (tmp_path / "leaderboard_2026-09-19.json").write_text(json.dumps([{"fullname": "REVE", "adapter": "probe", "bcic2a_accuracy": 0.19}]))
-    script = str(REPO / "scripts/run_openeegbench.py")
+    script = str(REPO / "evaluation/run_openeegbench.py")
     r = subprocess.run([sys.executable, script, "summarize", str(tmp_path)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "| model | strategy | BCIC-IV-2a | CHB-MIT | mean adj. (1 tasks) |" in r.stdout      # "old" lacks CHB-MIT
@@ -84,7 +84,7 @@ def test_summary_table(tmp_path):
           {"fullname": "BIOT", "adapter": "probe", "bcic2a_accuracy": 0.0183}]
     (tmp_path / "leaderboard_2026-09-19.json").write_text(json.dumps(lb))
     out = tmp_path / "summary.md"
-    r = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "summarize", str(tmp_path), "--out", str(out)],
+    r = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "summarize", str(tmp_path), "--out", str(out)],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     text = out.read_text()
@@ -95,7 +95,7 @@ def test_summary_table(tmp_path):
     # a label with a missing seed on one task is flagged, not silently averaged as complete
     part = pd.read_csv(tmp_path / "reve-base-retested.csv"); part = part[~((part.dataset == "braindecode/faced") & (part.seed == 1) & (part.finetuning == "frozen"))]
     part["label"] = "partial"; part.to_csv(tmp_path / "partial.csv", index=False)
-    r = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "summarize", str(tmp_path)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "summarize", str(tmp_path)], capture_output=True, text=True)
     assert "| partial | probe (1–2 seeds, incomplete) |" in r.stdout and "| partial | fine-tune (2 seeds) |" in r.stdout
 
 
@@ -111,7 +111,7 @@ def test_mean_column_uses_only_the_tasks_every_row_has(tmp_path):
     df = pd.DataFrame(rows)
     for label, sub in df.groupby("label"):
         sub.to_csv(tmp_path / f"{label}.csv", index=False)
-    r = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "summarize", str(tmp_path)],
+    r = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "summarize", str(tmp_path)],
                        capture_output=True, text=True, check=True)
     assert "mean adj. (4 tasks)" in r.stdout                     # FACED excluded from the mean, still a column
     assert "| FACED |" in r.stdout and "| four-task | probe (2 seeds) | 0.600 (0.467) | 0.600 (0.467) | — |" in r.stdout
@@ -121,7 +121,7 @@ def test_mean_column_uses_only_the_tasks_every_row_has(tmp_path):
 
 
 def test_run_requires_exactly_one_weight_source():
-    r = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "run", "--label", "x"],
+    r = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "run", "--label", "x"],
                        capture_output=True, text=True)
     assert r.returncode != 0 and ("exactly one" in r.stderr or "No module named" in r.stderr)
 
@@ -187,14 +187,14 @@ def test_compare_tables_show_deltas_to_the_reference(tmp_path):
         sub.to_csv(tmp_path / f"{label}.csv", index=False)
     (tmp_path / "leaderboard_2026-09-19.json").write_text(json.dumps([{"fullname": "REVE", "adapter": "probe", "bcic2a_accuracy": 0.19,
         "physionet_accuracy": 0.38, "mdd_mumtaz2016_accuracy": 0.68, "arithmetic_zyma2019_accuracy": 0.30}]))
-    r = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "compare", str(tmp_path)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "compare", str(tmp_path)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "### probe" in r.stdout and "### fine-tune" in r.stdout   # the tables say probe and fine-tune (2026-11-03); the CSV keeps the package's names
     assert "| **reve-base-retested** |" in r.stdout                                    # the reference row is marked and carries no delta
     # small: raw 0.71 -> adjusted (0.71-0.25)/0.75 = 0.613 on 4-class, delta vs base (0.61 -> 0.480) = +0.133
     assert "0.613 (+0.133)" in r.stdout
     assert "| reve-base-released (leaderboard, probe) |" in r.stdout and "(leaderboard, fine-tune" not in r.stdout   # only under its own strategy
-    bad = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "compare", str(tmp_path), "--ref", "nope"],
+    bad = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "compare", str(tmp_path), "--ref", "nope"],
                          capture_output=True, text=True)
     assert bad.returncode != 0 and "has no CSV" in bad.stderr
 
@@ -255,13 +255,19 @@ def test_merge_upserts_cells_from_another_cluster_and_refuses_other_weights(tmp_
     into = tmp_path / "into.csv"; new = tmp_path / "new.csv"
     rows("sha256:aa", [("faced", "frozen", 0, "failed", None), ("faced", "frozen", 1, "completed", 0.25), ("chbmit", "frozen", 0, "failed", None)]).to_csv(into, index=False)
     rows("sha256:aa", [("faced", "frozen", 0, "completed", 0.26), ("chbmit", "frozen", 0, "completed", 0.8)]).to_csv(new, index=False)
-    r = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "merge", str(into), str(new)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "merge", str(into), str(new)], capture_output=True, text=True)
     assert r.returncode == 0 and "3 rows + 2 merged -> 3 rows, 0 not completed" in r.stdout, r.stdout + r.stderr
     got = pd.read_csv(into)
     assert list(got["status"]) == ["completed"] * 3 and got.loc[got.dataset == TASKS["faced"][0]].sort_values("seed")["test_balanced_accuracy"].tolist() == [0.26, 0.25]
     rows("sha256:bb", [("faced", "frozen", 2, "completed", 0.3)]).to_csv(new, index=False)
-    bad = subprocess.run([sys.executable, str(REPO / "scripts/run_openeegbench.py"), "merge", str(into), str(new)], capture_output=True, text=True)
+    bad = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "merge", str(into), str(new)], capture_output=True, text=True)
     assert bad.returncode != 0 and "refusing to merge" in bad.stderr and len(pd.read_csv(into)) == 3   # untouched
+    # another export of the same checkpoint: the rows take the target's identity, so the label keeps one
+    same = subprocess.run([sys.executable, str(REPO / "evaluation/run_openeegbench.py"), "merge", str(into), str(new), "--same-encoder"],
+                          capture_output=True, text=True)
+    assert same.returncode == 0 and "sha256:bb recorded as sha256:aa" in same.stdout, same.stdout + same.stderr
+    got = pd.read_csv(into)
+    assert len(got) == 4 and set(got["weights"]) == {"sha256:aa"}
 
 
 def test_every_task_has_a_pinned_revision():
@@ -298,3 +304,88 @@ def test_stage_copies_one_revision_with_its_blobs_and_skips_what_is_there(tmp_pa
         stage_repo(src, dst, folder, "absent")
     with pytest.raises(SystemExit, match="no snapshot"):
         stage_repo(src, dst, "datasets--braindecode--faced", "rev")
+
+
+def test_loader_workers_share_through_the_file_system_with_the_full_file_limit():
+    import resource
+
+    import torch.multiprocessing as mp
+
+    from run_openeegbench import loader_limits
+
+    before = mp.get_sharing_strategy()
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        loader_limits()
+        assert mp.get_sharing_strategy() == "file_system"
+        assert resource.getrlimit(resource.RLIMIT_NOFILE)[0] == hard or hard == resource.RLIM_INFINITY
+    finally:
+        mp.set_sharing_strategy(before)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_failed_cells_are_cleared_before_the_run():
+    from types import SimpleNamespace
+
+    from run_openeegbench import clear_failed
+
+    cleared = []
+    def cell(status):
+        return SimpleNamespace(infra=SimpleNamespace(status=lambda: status, clear_job=lambda: cleared.append(status)))
+    assert clear_failed([cell("completed"), cell("failed"), cell("not submitted"), cell("failed")]) == 2
+    assert cleared == ["failed", "failed"]
+
+
+def test_the_label_csv_is_written_under_a_lock(tmp_path):
+    from run_openeegbench import locked
+
+    p = tmp_path / "x.csv"
+    with locked(p):
+        p.write_text("a\n1\n")
+    assert (tmp_path / "x.csv.lock").exists() and p.read_text() == "a\n1\n"
+
+
+def _run_with_fake_benchmark(tmp_path, monkeypatch, rows):
+    """run() with the package replaced: one cell, run_many returns `rows`; Hub weights, so no checkpoint is hashed."""
+    import types
+    from types import SimpleNamespace
+
+    from run_openeegbench import run
+
+    cell = SimpleNamespace(seed=0, infra=SimpleNamespace(status=lambda: "completed"))
+    cell.infra.clone_obj = lambda _: cell
+    oeb = types.ModuleType("open_eeg_bench"); oeb.benchmark = lambda *a, **k: [cell]
+    backbones = types.ModuleType("open_eeg_bench.default_configs.backbones")
+    backbones.reve = lambda hub_repo, checkpoint_path: SimpleNamespace(
+        model_cls=None, hub_repo=hub_repo, checkpoint_path=checkpoint_path, model_kwargs={}, peft_target_modules=None,
+        peft_ff_modules=None, head_module_name=None, normalization=None)
+    experiment = types.ModuleType("open_eeg_bench.experiment"); experiment.run_many = lambda *a, **k: rows.copy()
+    for name, mod in {"open_eeg_bench": oeb, "open_eeg_bench.default_configs": types.ModuleType("open_eeg_bench.default_configs"),
+                      "open_eeg_bench.default_configs.backbones": backbones, "open_eeg_bench.experiment": experiment}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    run(SimpleNamespace(hub_repo="brain-bzh/reve-base", checkpoint=None, datasets=None, cache=str(tmp_path / "cache"),
+                        strategies=["frozen"], seeds=1, device="cpu", num_workers=0, max_workers=1,
+                        out=str(tmp_path), label="reve-base-retested", force=False))
+
+
+def test_a_refused_merge_keeps_the_new_rows_beside_the_csv(tmp_path, monkeypatch):
+    """A refused merge (the label's CSV named by another export of the same encoder) used to throw the new rows away.
+    Now they stay in a side file, the CSV is untouched, and the message gives the merge command; a merge that succeeds
+    leaves no side file."""
+    rows = pd.DataFrame([dict(dataset=TASKS[t][0], finetuning="frozen", seed=0, status="completed", test_balanced_accuracy=acc)
+                         for t, acc in (("bcic2a", 0.5), ("faced", 0.75))])
+    p = tmp_path / "reve-base-retested.csv"
+    _rows("sha256:1111111111111111", 0.3).assign(label="reve-base-retested").to_csv(p, index=False)
+    before = p.read_bytes()
+    with pytest.raises(SystemExit, match="refusing to merge") as e:
+        _run_with_fake_benchmark(tmp_path, monkeypatch, rows)
+    side = tmp_path / "reve-base-retested.brain-bzh-reve-base.123.rows"
+    assert f"merge {p} {side} --same-encoder" in str(e.value)
+    assert p.read_bytes() == before and [f.name for f in tmp_path.glob("*.rows")] == [side.name]
+    kept = pd.read_csv(side)
+    assert kept[["dataset", "test_balanced_accuracy"]].values.tolist() == rows[["dataset", "test_balanced_accuracy"]].values.tolist()
+    assert set(kept["weights"]) == {"hub:brain-bzh/reve-base"}
+    side.unlink(); p.unlink()
+    _run_with_fake_benchmark(tmp_path, monkeypatch, rows)
+    assert len(pd.read_csv(p)) == 2 and not list(tmp_path.glob("*.rows"))

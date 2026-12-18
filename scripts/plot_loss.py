@@ -3,7 +3,8 @@
   python plot_loss.py $CKPTROOT/<run>/run/loss.csv --log $LOGS/train-<jobid>.out --out $OUTROOT/runs/<run>/loss.png
 
 Inputs: loss.csv (patch 3: the EMA at the last step of each epoch) and the job log, whose progress lines carry every
-iteration's loss and EMA. Outputs: loss.png (every logged step, the EMA and the epoch means over the run), loss-epochs.png (the initial loss at\nepoch 0, then one point per epoch at 1..E) and loss-epochs.csv with one row per epoch: iterations,
+iteration's loss and EMA; or the braindecode route's loss.csv alone (training/train.py: epoch, step, loss, lr, one row
+per step), whose EMA is computed here as reve_eeg's (0.95, restarted each epoch). Outputs: loss.png (every logged step, the EMA and the epoch means over the run), loss-epochs.png (the initial loss at\nepoch 0, then one point per epoch at 1..E) and loss-epochs.csv with one row per epoch: iterations,
 seconds, first_loss (the loss of the epoch's first logged step; epoch 0's is the run's initial loss), mean_loss,
 median_loss, mean_loss_ema, last_loss_ema (the value loss.csv records). The mean over an epoch is the number to read:
 the last-step EMA depends on which channel-count group the final batches came from (a 19-channel and a 129-channel batch
@@ -43,6 +44,17 @@ def clean(rows: list[dict], loss_cap_factor: float = 20.0) -> tuple[list[dict], 
     return keep, n
 
 
+def steps_to_rows(csv_rows: list[dict]) -> tuple[list[dict], int]:
+    """The braindecode route's per-step loss.csv as parse()'s rows, with reve_eeg's EMA, and the steps per epoch."""
+    n = Counter(int(r["epoch"]) for r in csv_rows)
+    rows, ema = [], {}
+    for r in csv_rows:
+        e, loss = int(r["epoch"]), float(r["loss"])
+        ema[e] = 0.95 * ema[e] + 0.05 * loss if e in ema else loss
+        rows.append({"epoch": e, "it": int(r["step"]), "n_iter": n[e], "loss": loss, "loss_ema": ema[e]})
+    return rows, Counter(n.values()).most_common(1)[0][0]
+
+
 def epoch_table(rows: list[dict], csv_rows: list[dict]) -> list[dict]:
     """One row per epoch from the iterations, joined with loss.csv's end-of-epoch EMA."""
     by: dict[int, list[dict]] = defaultdict(list)
@@ -53,7 +65,7 @@ def epoch_table(rows: list[dict], csv_rows: list[dict]) -> list[dict]:
     for e in sorted(set(by) | set(end)):
         it = sorted(by.get(e, []), key=lambda r: r["it"])
         row = {"epoch": e, "iterations": it[0]["n_iter"] if it else end.get(e, {}).get("iterations", ""),
-               "logged_steps": len(it), "seconds": end[e]["seconds"] if e in end else (f"{it[-1]['seconds']:.1f}" if it else "")}
+               "logged_steps": len(it), "seconds": end[e]["seconds"] if e in end else (f"{it[-1]['seconds']:.1f}" if it and "seconds" in it[-1] else "")}
         if it:
             losses = [r["loss"] for r in it]
             row.update(first_loss=f"{it[0]['loss']:.4f}", mean_loss=f"{sum(losses) / len(losses):.4f}",
@@ -117,7 +129,9 @@ def main() -> None:
     out = Path(a.out)
     csv_rows = list(csv.DictReader(open(a.loss_csv)))
     rows, n = ([], 0)
-    if a.log:
+    if csv_rows and "step" in csv_rows[0]:          # the braindecode route's: one row per step, no log needed
+        (rows, n), csv_rows = steps_to_rows(csv_rows), []
+    elif a.log:
         rows, n = clean(parse(Path(a.log).read_text(errors="replace")))
     table = epoch_table(rows, csv_rows)
     epochs_csv = Path(a.epochs_csv) if a.epochs_csv else out.with_name("loss-epochs.csv")
