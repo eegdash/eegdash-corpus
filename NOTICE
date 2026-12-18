@@ -2,9 +2,8 @@ EEGDash Corpus: code
 
 Everything in this repository is licensed under the BSD 3-Clause License (LICENSE), except as stated below.
 
-patches/ (PATCHES.md, apply_patches.sh, zarr_loader.py) and tests/test_patches.py quote lines of reve_eeg
-(https://github.com/elouayas/reve_eeg, commit 06a7059): the anchor lines the patches search for and replace, and the
-original text the tests restore. Those quoted lines remain under reve_eeg's licence, reproduced here:
+training/ (mae.py, optim.py, train.py, data.py) is derived from reve_eeg (https://github.com/elouayas/reve_eeg,
+commit 06a7059), as each file says. What it takes from reve_eeg remains under reve_eeg's licence, reproduced here:
 
 MIT License
 

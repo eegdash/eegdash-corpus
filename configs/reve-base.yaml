@@ -1,18 +1,19 @@
-# REVE-Base pretraining on an EEGDash Zarr store: the settings of train.sh's runs (patched reve_eeg 06a7059).
+# REVE-Base pretraining on an EEGDash Zarr store with the baseline's settings: the defaults of its launcher (train.sh at
+# tag reve-eeg-route, which ran reve_eeg 06a7059 with patches 1 and 3-12).
 # python -m training.train --config configs/reve-base.yaml data.path=<store>.zarr run=<name> out=<dir> seed=<n>
-# Where train.sh and reve_eeg's Hydra configs (src/configs/) differ, train.sh wins, said on the line.
+# Where the baseline and reve_eeg's Hydra configs (src/configs/) differ, the baseline's value is here, said on the line.
 
 data:
   path: null                 # required: the .zarr store
   licences: null             # keep these SPDX licences only (null: all)
   datasets: null             # keep these dataset ids only (null: all)
-  exclude: []                # leave these dataset ids out (train.sh EXCLUDE_DATASETS, patch 8)
+  exclude: []                # leave these dataset ids out (patch 8)
   sd_floor: 1.0e-6           # a channel with session SD at most this reads 0 (reve_eeg: x / (SD + 1e-10))
   clip: 15.0                 # preprocessing/default.yaml clip
   tokens: 4800               # channel-windows per batch per process: 4800 // C windows (16 x trainer.batch_size 300)
   min_chans: 7               # channel counts <= 6 are skipped, as GroupedSampler does
-  num_workers: 8             # train.sh WORKERS (reve_eeg: min(16, cpu_count))
-  prefetch_factor: 4         # train.sh (reve_eeg: 3)
+  num_workers: 8             # the baseline's (reve_eeg: min(16, cpu_count))
+  prefetch_factor: 4         # the baseline's (reve_eeg: 3)
   pin_memory: true
 
 masking:                     # preprocessing/default.yaml, in reve_block_masks' names
@@ -52,9 +53,9 @@ mae:                         # ReveMAE arguments
   init_cutoff_factor: 3.0
 
 optimizer:                   # optimizer/stable_adamw.yaml
-  lr: 2.4e-4                 # the peak; train.sh LR (reve_eeg trainer.lr: 1e-3)
+  lr: 2.4e-4                 # the peak; the baseline's (reve_eeg trainer.lr: 1e-3)
   weight_decay: 0.01
-  betas: [0.9, 0.95]         # train.sh BETAS (reve_eeg: [0.92, 0.999])
+  betas: [0.9, 0.95]         # the baseline's (reve_eeg: [0.92, 0.999])
   eps: 1.0e-9
 
 scheduler:                   # scheduler/trapezoid.yaml, one cycle per epoch; the plateau is the rest (0.8)
@@ -64,11 +65,11 @@ scheduler:                   # scheduler/trapezoid.yaml, one cycle per epoch; th
   end_lr: 1.0e-6
 
 trainer:
-  epochs: 17                 # train.sh EPOCHS (reve_eeg: 200)
-  mixed_precision: fp16      # train.sh MIXED_PRECISION (V100); bf16 on A100/H100
+  epochs: 17                 # the baseline's (reve_eeg: 200)
+  mixed_precision: fp16      # the baseline's (V100); bf16 on A100/H100
   grad_clip_norm: 5.0        # config_train.yaml
   log_every: 100             # print the loss every N steps (patch 6)
-  encoder_every: 5           # encoder snapshot every N epochs, 0 = off (train.sh REVE_ENCODER_EVERY, patch 7)
+  encoder_every: 5           # encoder snapshot every N epochs, 0 = off (the baseline's, patch 7)
   keep_states: 5             # epoch states kept (checkpointing.max_states)
 
 wandb:                       # Weights & Biases, off by default; optional dependency (pip install wandb==0.30.0), login yours (wandb login)
@@ -80,6 +81,6 @@ wandb:                       # Weights & Biases, off by default; optional depend
   mode: online               # online or offline (wandb sync later)
   dir: null
 
-seed: null                   # required, as train.sh's SEED (pretrain.sh's default 1; reve_eeg's 42 was never applied)
+seed: null                   # required (pretrain.sh's SEED, default 1; reve_eeg's 42 was never applied)
 run: null                    # required: run name
 out: null                    # required: the run's files go to <out>/<run>/

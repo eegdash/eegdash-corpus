@@ -1,7 +1,7 @@
 """REVE's optimiser and learning-rate schedule: optimi's StableAdamW and reve_eeg's CyclicTrapezoidLR as a LambdaLR factor.
 Derived from elouayas/reve_eeg (MIT): src/utils/optim.py, src/configs/{optimizer/stable_adamw,scheduler/trapezoid}.yaml.
 
-Differences from reve_eeg: optimi's StableAdamW (foreach) for reve_eeg's copy of it; betas (0.9, 0.95) in the config, train.sh's,
+Differences from reve_eeg: optimi's StableAdamW (foreach) for reve_eeg's copy of it; betas (0.9, 0.95) in the config, the baseline's,
 not reve_eeg's (0.92, 0.999); the schedule a LambdaLR factor of the peak, equal to CyclicTrapezoidLR's rate to one rounding.
 """
 

@@ -1,22 +1,19 @@
 """training/train.py on a tiny store written by EEGDash's writer and a tiny REVE: two epochs, an exact resume, the
-encoder exported both ways, a two-process launch, the dataset overrides, and the config against reve_eeg and train.sh."""
+encoder exported both ways, a two-process launch, the dataset overrides, and the baseline's settings pinned."""
 
 import csv
 import json
 import math
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-NAMES = sorted(["C3", "C4", "Cz", "F3", "F4", "Fz", "O1", "P3", "P4", "Pz"])
 # 2 layers of width 64, 40 channel-windows per batch: 20 windows of 8 channels (4 batches of 5) and 20 of 10
 # (5 batches of 4), 9 steps per epoch; a 0.3 warm-up and cool-down gives each phase 2 steps.
 TINY = ["model.encoder.embed_dim=64", "model.encoder.depth=2", "model.encoder.heads=2", "model.encoder.head_dim=32",
@@ -24,24 +21,6 @@ TINY = ["model.encoder.embed_dim=64", "model.encoder.depth=2", "model.encoder.he
         "model.decoder.decoder_head_dim=32", "data.tokens=40", "data.num_workers=0", "data.pin_memory=false",
         "scheduler.warmup=0.3", "scheduler.cooldown=0.3", "trainer.mixed_precision=no", "trainer.log_every=1",
         "trainer.encoder_every=1", "seed=1", "trainer.epochs=2"]
-
-
-@pytest.fixture(scope="module")
-def store(tmp_path_factory):
-    """Two datasets, one bucket each: 8 and 10 channels, 20 windows of 2,000 samples each."""
-    from eegdash.corpus_convert import WINDOW, Bank, Prepared, ZarrGroupWriter
-    from eegdash.corpus_merge import merge_parts
-
-    tmp, rng = tmp_path_factory.mktemp("store"), np.random.default_rng(0)
-    bank = Bank(NAMES, rng.normal(0, 0.05, (len(NAMES), 3)).astype("float32"))
-    licences = {"ds999901": "CC0-1.0", "ds999902": "CC0-1.0"}
-    for dsid, names in zip(licences, (NAMES[:8], NAMES)):
-        writer = ZarrGroupWriter(tmp / dsid, dsid, bank, compress=False)
-        signal = rng.normal(0, 20, (20 * WINDOW + 1, len(names))).astype("<f4")
-        writer.append(Prepared(signal, names, [], 200.0), "r0", {})
-        writer.finalize({})
-    merge_parts([tmp / d for d in licences], tmp, "tiny", link="copy", licences=licences)
-    return tmp / "tiny" / "tiny.zarr"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -125,19 +104,13 @@ def test_wandb_off_by_default_and_on_logs_reve_eeg_keys(store, tmp_path, monkeyp
     assert len(expected) == 6 and calls == expected  # steps 0, 4, 8 of each epoch; loss.csv holds repr floats
 
 
-def test_exported_encoder_loads_in_braindecode_and_reve_eeg(two_epochs, reve_src):
-    from types import SimpleNamespace as NS
-
+def test_exported_encoder_loads_in_braindecode(two_epochs):
     from braindecode.models import REVE
-    from models.encoder import get_reve_model
 
     two_epochs = two_epochs[0]
     sd = torch.load(two_epochs / "encoder.pth", map_location="cpu")
     loaded = REVE.from_pretrained(str(two_epochs / "encoder")).state_dict()
     assert set(loaded) == set(sd) and all(torch.equal(loaded[k], sd[k]) for k in sd)
-    t = NS(embed_dim=64, depth=2, heads=2, head_dim=32, mlp_dim_ratio=2.66, use_geglu=True)
-    ref = get_reve_model(NS(encoder=NS(transformer=t, freqs=4, noise_ratio=0.0025, patch_size=200, patch_overlap=20)))
-    ref.load_state_dict(sd, strict=True)
 
 
 def test_two_process_launch(store, tmp_path):
@@ -173,40 +146,28 @@ def test_dataset_overrides_take_a_bare_id_or_a_comma_list(store):
     assert windows("data.datasets=ds999901,ds999902") == windows("data.licences=CC0-1.0") == [8] * 20 + [10] * 20
 
 
-def test_config_is_reve_eeg_with_train_sh_over_it(reve_src):
-    """Every setting of configs/reve-base.yaml against reve_eeg's Hydra configs and loader, train.sh's defaults over them."""
-    ours, sh = yaml.safe_load((ROOT / "configs/reve-base.yaml").read_text()), (ROOT / "train.sh").read_text()
-    knob = dict(re.findall(r"(\w+)=\$\{\w+:-([^}]*)\}", sh))  # train.sh's VAR=${VAR:-default}
-
-    def hydra(name):
-        return yaml.safe_load((reve_src / "configs" / f"{name}.yaml").read_text())
-
-    top, enc, dec, pre = hydra("config_train"), hydra(f"encoder/{knob['ENCODER']}"), hydra("decoder/base"), hydra("preprocessing/default")
-    opt, sch, loader = hydra("optimizer/stable_adamw"), hydra("scheduler/trapezoid"), (reve_src / "utils/data_loading.py").read_text()
-    e, d, m, o, t = (ours["model"]["encoder"], ours["model"]["decoder"], ours["masking"], ours["optimizer"], ours["trainer"])
-    pairs = {
-        **{f"encoder {k}": (e[k], enc["transformer"][k]) for k in ("embed_dim", "depth", "heads", "head_dim", "mlp_dim_ratio", "use_geglu")},
-        **{f"encoder {k}": (e[k], enc[k]) for k in ("freqs", "patch_size", "patch_overlap")},
-        "position noise": (ours["mae"]["position_noise"], enc["noise_ratio"]),
-        **{f"decoder {k}": (d[f"decoder_{k}"], dec["transformer"][k]) for k in ("embed_dim", "depth", "heads", "head_dim", "mlp_dim_ratio")},
-        "window": (e["n_times"], pre["window_duration"]), "clip": (ours["data"]["clip"], pre["clip"]),
-        **{f"masking {a}": (m[a], pre["masking"][b]) for a, b in (("mask_ratio", "ratio"), ("radius", "radius_spat_mask"),
-           ("block_patches", "radius_temp_mask"), ("dropout_ratio", "dropout_ratio"), ("dropout_radius", "dropout_radius"))},
-        "weight decay": (o["weight_decay"], opt["weight_decay"]), "eps": (o["eps"], float(opt["eps"])),
-        **{f"scheduler {a}": (ours["scheduler"][a], float(sch[b])) for a, b in (("warmup", "warmup_steps"),
-           ("cooldown", "cooldown_steps"), ("start_lr", "start_lr"), ("end_lr", "end_lr"))},
-        "secondary loss weight": (ours["mae"]["secondary_loss_weight"], top["token_avg_lambda"] * top["token_avg"]),
-        "clip norm": (t["grad_clip_norm"], top["trainer"]["grad_clip_norm"] * top["trainer"]["grad_clip"]),
-        "states kept": (t["keep_states"], top["checkpointing"]["max_states"]),
-        "tokens": (ours["data"]["tokens"], int(re.search(r"C = (\d+) \* global_batch_size", loader)[1]) * int(knob["BS"])),
-        "min channels": (ours["data"]["min_chans"], int(re.search(r"if c > (\d+)\]", loader)[1]) + 1),
-        "epochs": (t["epochs"], int(knob["EPOCHS"])), "lr": (o["lr"], float(knob["LR"])),
-        "betas": (o["betas"], [float(b) for b in knob["BETAS"].split(",")]), "workers": (ours["data"]["num_workers"], int(knob["WORKERS"])),
-        "prefetch": (ours["data"]["prefetch_factor"], int(re.search(r"prefetch_factor=(\d+)", sh)[1])),
-        "precision": (t["mixed_precision"], knob["MIXED_PRECISION"]), "encoder every": (t["encoder_every"], int(knob["REVE_ENCODER_EVERY"])),
+def test_config_holds_the_baseline_settings():
+    """configs/reve-base.yaml's settings are the baseline's (reve-base-reve-v0-run1 and -run2); a changed value fails
+    here."""
+    ours = yaml.safe_load((ROOT / "configs/reve-base.yaml").read_text())
+    assert {k: ours[k] for k in ("data", "masking", "model", "mae", "optimizer", "scheduler", "trainer", "seed")} == {
+        "data": {"path": None, "licences": None, "datasets": None, "exclude": [], "sd_floor": 1e-6, "clip": 15.0,
+                 "tokens": 4800, "min_chans": 7, "num_workers": 8, "prefetch_factor": 4, "pin_memory": True},
+        "masking": {"mask_ratio": 0.55, "radius": 0.03, "block_patches": 3, "dropout_ratio": 0.1,
+                    "dropout_radius": 0.04},
+        "model": {"encoder": {"n_outputs": None, "n_chans": 19, "n_times": 2000, "sfreq": 200, "embed_dim": 512,
+                              "depth": 22, "heads": 8, "head_dim": 64, "mlp_dim_ratio": 2.66, "use_geglu": True,
+                              "freqs": 4, "patch_size": 200, "patch_overlap": 20},
+                  "decoder": {"decoder_embed_dim": 512, "decoder_depth": 4, "decoder_heads": 8, "decoder_head_dim": 64,
+                              "decoder_mlp_dim_ratio": 2.66}},
+        "mae": {"secondary_loss_weight": 0.1, "secondary_mlp_ratio": 4, "position_noise": 0.0025, "init_std": 0.02,
+                "init_cutoff_factor": 3.0},
+        "optimizer": {"lr": 2.4e-4, "weight_decay": 0.01, "betas": [0.9, 0.95], "eps": 1e-9},
+        "scheduler": {"warmup": 0.1, "cooldown": 0.1, "start_lr": 1e-5, "end_lr": 1e-6},
+        "trainer": {"epochs": 17, "mixed_precision": "fp16", "grad_clip_norm": 5.0, "log_every": 100,
+                    "encoder_every": 5, "keep_states": 5},
+        "seed": None,  # required on the command line; pretrain.sh's default 1
     }
-    assert len(pairs) == 40 and {k: v for k, v in pairs.items() if v[0] != v[1]} == {}
-    assert hydra("encoder/small") == {**enc, "transformer": {**enc["transformer"], "depth": 4}}  # Small: depth=4
 
 
 if __name__ == "__main__":  # test_two_process_launch's script: train.main, each rank's seed and batches written to TRACE

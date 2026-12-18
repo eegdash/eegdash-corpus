@@ -3,7 +3,6 @@ refuse, and that neither is tied to one cluster. Every external program is a stu
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -70,14 +69,6 @@ def run(script: str, args: list[str], env_extra: dict, stubs) -> subprocess.Comp
     return subprocess.run(["bash", str(REPO / script), *args], capture_output=True, text=True, env=env)
 
 
-def patched_checkout(tmp_path: Path) -> Path:
-    """A folder that looks like a patched reve_eeg checkout to pretrain.sh (the marker patch 8 leaves)."""
-    reve = tmp_path / "reve_eeg"
-    (reve / "src" / "utils").mkdir(parents=True)
-    (reve / "src" / "utils" / "data_loading.py").write_text("    return _zarr_train_loader(args)  # PATCH 8\n")
-    return reve
-
-
 def test_download_prints_the_licence_terms_and_downloads_nothing_until_accepted(tmp_path, stubs):
     r = run("download.sh", [str(tmp_path / "data")], {}, stubs)
     assert r.returncode != 0 and "DATA=" not in r.stdout
@@ -115,66 +106,38 @@ def launch_line(log: Path) -> str:
     return lines[0]
 
 
-def test_pretrain_on_one_machine_uses_its_gpus_and_the_baselines_settings(tmp_path, stubs):
-    env = {"DATA": "/d/eegdash-corpus-reve-v0.zarr", "CKPT": str(tmp_path / "ckpt"), "REVE_EEG": str(patched_checkout(tmp_path))}
-    r = run("pretrain.sh", [], env, stubs)
+def test_pretrain_on_one_machine_uses_its_gpus_and_the_baselines_config(tmp_path, stubs):
+    r = run("pretrain.sh", [], {"DATA": "/d/eegdash-corpus-reve-v0.zarr", "CKPT": str(tmp_path / "ckpt")}, stubs)
     assert r.returncode == 0, r.stderr
-    line = launch_line(stubs[1])
-    assert "--num_processes 4 --num_machines 1 " in line and "--machine_rank" not in line
-    assert "--multi_gpu" in line  # stated on one machine too: a saved `accelerate config` may say one GPU
-    for setting in ("encoder=base", "data.path=/d/eegdash-corpus-reve-v0.zarr", "trainer.epochs=17", "trainer.batch_size=300",
-                    "trainer.lr=2.4e-4", "optimizer.betas=[0.9,0.95]", "seed=1", "name=reve-base-reve-v0-seed1", "checkpointing.load_last_state=False"):
-        assert setting in line, setting
+    assert launch_line(stubs[1]) == ("accelerate launch --num_processes 4 --num_machines 1 --multi_gpu -m training.train "
+                                     "--config configs/reve-base.yaml data.path=/d/eegdash-corpus-reve-v0.zarr "
+                                     f"out={tmp_path}/ckpt run=run seed=1")
 
 
 def test_pretrain_with_one_gpu_launches_one_process(tmp_path, stubs):
-    env = {"DATA": "/d/x.zarr", "CKPT": str(tmp_path / "ckpt"), "REVE_EEG": str(patched_checkout(tmp_path)), "GPUS": "1"}
-    r = run("pretrain.sh", [], env, stubs)
+    r = run("pretrain.sh", [], {"DATA": "/d/x.zarr", "CKPT": str(tmp_path / "ckpt"), "GPUS": "1"}, stubs)
     assert r.returncode == 0, r.stderr
     line = launch_line(stubs[1])
-    assert "--num_processes 1 --num_machines 1 " in line and "--multi_gpu" not in line
+    assert "--num_processes 1 --num_machines 1 -m" in line and "--multi_gpu" not in line
 
 
-def test_pretrain_on_several_machines_passes_the_rendezvous(tmp_path, stubs):
-    env = {"DATA": "/d/x.zarr", "CKPT": str(tmp_path / "ckpt"), "REVE_EEG": str(patched_checkout(tmp_path)), "NNODES": "4"}
+def test_pretrain_on_several_machines_passes_the_rendezvous_and_the_overrides(tmp_path, stubs):
+    env = {"DATA": "/d/x.zarr", "CKPT": str(tmp_path / "ckpt"), "NNODES": "4"}
     for missing in ({"NODE_RANK": "2"}, {"MAIN_HOST": "n01"}):
         r = run("pretrain.sh", [], {**env, **missing}, stubs)
         assert r.returncode != 0 and "several machines" in r.stderr and not stubs[1].exists()
-    r = run("pretrain.sh", [], {**env, "NODE_RANK": "2", "MAIN_HOST": "n01", "SEED": "3"}, stubs)
+    r = run("pretrain.sh", ["trainer.mixed_precision=bf16", "data.num_workers=16"],
+            {**env, "NODE_RANK": "2", "MAIN_HOST": "n01", "SEED": "3"}, stubs)
     assert r.returncode == 0, r.stderr
     line = launch_line(stubs[1])
-    assert "--num_processes 16 --num_machines 4 " in line and "--multi_gpu" in line
-    assert "--machine_rank 2 --main_process_ip n01 --main_process_port 29500" in line
-    assert "trainer.n_nodes=4" in line and "seed=3" in line and "name=reve-base-reve-v0-seed3" in line
+    assert "--num_processes 16 --num_machines 4 --multi_gpu --machine_rank 2 --main_process_ip n01 --main_process_port 29500 -m" in line
+    assert line.endswith("run=run seed=3 trainer.mixed_precision=bf16 data.num_workers=16")
 
 
-def test_pretrain_resumes_a_run_that_saved_a_state(tmp_path, stubs):
-    ckpt = tmp_path / "ckpt"
-    (ckpt / "states" / "reve-base-reve-v0-seed1" / "last").mkdir(parents=True)
-    env = {"DATA": "/d/x.zarr", "CKPT": str(ckpt), "REVE_EEG": str(patched_checkout(tmp_path))}
-    assert run("pretrain.sh", [], env, stubs).returncode == 0
-    assert "checkpointing.load_last_state=True" in launch_line(stubs[1])
-
-
-def test_pretrain_finds_reve_eeg_beside_the_repository(tmp_path, stubs):
-    """The Quick start clones reve_eeg next to this repository, not into the home directory (small on clusters)."""
-    repo = tmp_path / "work" / "eegdash-corpus"
-    repo.mkdir(parents=True)
-    shutil.copy(REPO / "pretrain.sh", repo / "pretrain.sh")
-    (repo / "train.sh").write_text(f'#!/bin/bash\necho "train REVE_EEG=$REVE_EEG" >> "{stubs[1]}"\n')
-    reve = patched_checkout(tmp_path / "work")
-    env = {"DATA": "/d/x.zarr", "CKPT": str(tmp_path / "ckpt"), "PATH": f"{stubs[0]}:/usr/bin:/bin"}
-    r = subprocess.run(["bash", str(repo / "pretrain.sh")], capture_output=True, text=True, env=env)
-    assert r.returncode == 0, r.stderr
-    assert stubs[1].read_text().strip() == f"train REVE_EEG={reve}"
-
-
-def test_pretrain_refuses_a_missing_store_and_an_unpatched_checkout(tmp_path, stubs):
-    reve = patched_checkout(tmp_path)
-    assert run("pretrain.sh", [], {"CKPT": "/c", "REVE_EEG": str(reve)}, stubs).returncode != 0
-    (reve / "src" / "utils" / "data_loading.py").write_text("# as cloned\n")
-    r = run("pretrain.sh", [], {"DATA": "/d/x.zarr", "CKPT": "/c", "REVE_EEG": str(reve)}, stubs)
-    assert r.returncode == 1 and "apply_patches.sh" in r.stderr and not stubs[1].exists()
+def test_pretrain_refuses_a_missing_store_or_checkpoint_directory(tmp_path, stubs):
+    for env in ({"CKPT": "/c"}, {"DATA": "/d/x.zarr"}):
+        r = run("pretrain.sh", [], env, stubs)
+        assert r.returncode != 0 and ("set DATA" in r.stderr or "set CKPT" in r.stderr) and not stubs[1].exists()
 
 
 def test_neither_script_is_tied_to_a_scheduler_or_a_site():
@@ -187,13 +150,6 @@ def test_neither_script_is_tied_to_a_scheduler_or_a_site():
 def pins(name: str) -> dict:
     lines = [ln.strip() for ln in (REPO / name).read_text().splitlines() if "==" in ln and not ln.startswith("#")]
     return {ln.split("==")[0].lower().replace("_", "-"): ln.split("==")[1].split("+")[0] for ln in lines}
-
-
-def test_the_short_requirements_are_the_full_environments_pins():
-    short, full = pins("requirements-pretraining.txt"), pins("requirements.txt")
-    assert {"torch", "zarr", "accelerate", "hydra-core", "transformers", "huggingface-hub"} <= set(short)
-    assert {k: full.get(k) for k in short} == short
-    assert short["torch"] == full["torchaudio"] == "2.10.0"   # the baseline's torch, built for CUDA 12.6
 
 
 def test_the_training_requirements_share_the_full_environments_pins():

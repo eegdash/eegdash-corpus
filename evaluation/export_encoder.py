@@ -1,7 +1,7 @@
 """Turn reve_eeg's `encoder.pth` (saved at the end of train.py, or an `encoder_epoch_<k>.pth` snapshot) into a
 braindecode REVE state dict that OpenEEGBench can load.
 
-Needs braindecode: the full requirements.txt environment has it; requirements-pretraining.txt leaves it out.
+Needs braindecode, which requirements.txt and requirements-training.txt both install.
 
 Key names: reve_eeg's local REVE class loads the Hugging Face `brain-bzh/reve-base` state dict with
 strict=True (src/models/encoder.py), and braindecode's REVE.from_pretrained loads the same HF repo, so

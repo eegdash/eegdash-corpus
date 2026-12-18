@@ -1,5 +1,5 @@
 """The data side of REVE pretraining: EEGDash's Zarr store, REVE's block masks per window and channel-homogeneous
-batches per process, as patches 8, 10, 11 and 12 of reve_eeg's loader (patches/) give them. Derived from
+batches per process, as patches 8, 10, 11 and 12 of reve_eeg's loader (tag reve-eeg-route) give them. Derived from
 elouayas/reve_eeg (MIT).
 
 Differences from the patched reve_eeg route:
@@ -23,7 +23,7 @@ def open_store(cfg):
     """The store's windows, normalised and clipped, without data.exclude's datasets (patch 8's REVE_EXCLUDE_DATASETS:
     an id no bucket carries is refused)."""
     d = cfg["data"]
-    licences, datasets, exclude = (v.split(",") if isinstance(v, str) else v  # a bare id or train.sh's a,b
+    licences, datasets, exclude = (v.split(",") if isinstance(v, str) else v  # a bare id or the baseline's a,b
                                    for v in (d["licences"], d["datasets"], d["exclude"]))
     meta = ZarrCorpusMetadata(d["path"])
     held, exclude = {b["dataset"] for b in meta.buckets()}, set(exclude)

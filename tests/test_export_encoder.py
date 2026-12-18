@@ -1,10 +1,9 @@
-"""A reve_eeg or training/ encoder state dict converts into braindecode's REVE with only the head missing; the Hub format
+"""A training/ encoder state dict converts into braindecode's REVE with only the head missing; the Hub format
 (save_pretrained / from_pretrained) round-trips and the model card carries licence and SHA-256."""
 
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,48 +11,10 @@ import torch
 EXPORT = Path(__file__).resolve().parents[1] / "evaluation" / "export_encoder.py"
 
 
-def _encoder_state(reve_src, depth, path):
-    from models.encoder import get_reve_model
-
-    cfg = SimpleNamespace(encoder=SimpleNamespace(
-        transformer=SimpleNamespace(embed_dim=512, depth=depth, heads=8, head_dim=64, mlp_dim_ratio=2.66, use_geglu=True),
-        freqs=4, noise_ratio=0.0025, patch_size=200, patch_overlap=20))
-    torch.save(get_reve_model(cfg).state_dict(), path)
-    return path
-
-
-@pytest.fixture(scope="module")
-def local_encoder_state(reve_src, tmp_path_factory):
-    return _encoder_state(reve_src, 22, tmp_path_factory.mktemp("enc") / "encoder.pth")
-
-
-def test_export_matches_braindecode_keys(local_encoder_state, tmp_path):
-    out = tmp_path / "reve_braindecode.pth"
-    r = subprocess.run([sys.executable, str(EXPORT),
-                        "--encoder", str(local_encoder_state), "--out", str(out)],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "head only: True" in r.stdout and "unexpected=0" in r.stdout
-    sd = torch.load(out, map_location="cpu")
-    assert any(k.startswith("transformer.layers.21.") for k in sd)  # depth 22 made it through
-    assert "depth 22" in r.stdout
-
-
-def test_export_infers_small_depth(reve_src, tmp_path):
-    """A REVE-Small snapshot (encoder=small, 4 layers) exports without flags: the size is read off the state dict."""
-    enc = _encoder_state(reve_src, 4, tmp_path / "encoder_epoch_5.pth")
-    out = tmp_path / "small.pth"
-    r = subprocess.run([sys.executable, str(EXPORT), "--encoder", str(enc), "--out", str(out)],
-                       capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "encoder size: embed_dim 512 depth 4 heads 8" in r.stdout and "head only: True" in r.stdout
-    sd = torch.load(out, map_location="cpu")
-    assert not any(k.startswith("transformer.layers.4.") for k in sd)
-
-
 def test_export_takes_the_braindecode_routes_encoder(tmp_path):
-    """training/train.py's encoder.pth (a headless braindecode REVE, configs/reve-base.yaml at a small size) exports the
-    same way: only the head missing, nothing unexpected, every encoder tensor carried over unchanged."""
+    """training/train.py's encoder.pth (a headless braindecode REVE, configs/reve-base.yaml at a small size) exports
+    without flags, its size read off the state dict: only the head missing, nothing unexpected, every encoder tensor
+    carried over unchanged."""
     import yaml
     from braindecode.models import REVE
 
