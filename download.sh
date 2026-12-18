@@ -5,7 +5,7 @@
 #   ACCEPT_LICENCES=1 bash download.sh /data                        # -> /data/eegdash-corpus-reve-v0/eegdash-corpus-reve-v0.zarr
 #   ACCEPT_LICENCES=1 VERIFY=hash JOBS=32 bash download.sh /data    # checks size and SHA-256; 32 files at a time
 #
-# Needs EEGDash's development version, in an environment of its own (README, Quick start, step 1). The corpus has no
+# Needs EEGDash's development version, which requirements-training.txt installs (README, Quick start). The corpus has no
 # licence of its own: each dataset keeps its own, and ACCEPT_LICENCES=1 accepts them. After an interruption, run the
 # same line again: a file already there with the listed size (and SHA-256, with VERIFY=hash) is skipped.
 set -euo pipefail

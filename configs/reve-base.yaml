@@ -1,5 +1,5 @@
-# REVE-Base pretraining on an EEGDash Zarr store with the baseline's settings: the defaults of its launcher (train.sh at
-# tag reve-eeg-route, which ran reve_eeg 06a7059 with patches 1 and 3-12).
+# REVE-Base pretraining on an EEGDash Zarr store with the baseline's settings, first those of the reve_eeg route's
+# launcher (train.sh at tag reve-eeg-route, which ran reve_eeg 06a7059 with patches 1 and 3-12).
 # python -m training.train --config configs/reve-base.yaml data.path=<store>.zarr run=<name> out=<dir> seed=<n>
 # Where the baseline and reve_eeg's Hydra configs (src/configs/) differ, the baseline's value is here, said on the line.
 
@@ -12,7 +12,7 @@ data:
   clip: 15.0                 # preprocessing/default.yaml clip
   tokens: 4800               # channel-windows per batch per process: 4800 // C windows (16 x trainer.batch_size 300)
   min_chans: 7               # channel counts <= 6 are skipped, as GroupedSampler does
-  num_workers: 8             # the baseline's (reve_eeg: min(16, cpu_count))
+  num_workers: 8             # train.sh's default; the baseline ran 36 (reve_eeg: min(16, cpu_count))
   prefetch_factor: 4         # the baseline's (reve_eeg: 3)
   pin_memory: true
 
@@ -69,7 +69,7 @@ trainer:
   mixed_precision: fp16      # the baseline's (V100); bf16 on A100/H100
   grad_clip_norm: 5.0        # config_train.yaml
   log_every: 100             # print the loss every N steps (patch 6)
-  encoder_every: 5           # encoder snapshot every N epochs, 0 = off (the baseline's, patch 7)
+  encoder_every: 5           # encoder snapshot every N epochs, 0 = off (train.sh's default, patch 7; the baseline ran 2)
   keep_states: 5             # epoch states kept (checkpointing.max_states)
 
 wandb:                       # Weights & Biases, off by default; optional dependency (pip install wandb==0.30.0), login yours (wandb login)
