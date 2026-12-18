@@ -1,4 +1,4 @@
-# requirements-training.txt: what the braindecode route (training/, in development) imports, and nothing else.
+# requirements-training.txt: what the braindecode route (training/) imports, and nothing else.
 # Python 3.11. No reve_eeg, no Hydra.
 #
 #   pip install -r requirements-training.txt --extra-index-url https://download.pytorch.org/whl/cu126
