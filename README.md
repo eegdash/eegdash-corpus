@@ -44,27 +44,23 @@ are at this repository's tag [`paper-v2`](https://github.com/eegdash/eegdash-cor
 Three steps, the same on a workstation or a cluster.
 
 ```bash
-# 1. Download the corpus (3.75 TB) with EEGDash, in an environment of its own
+# 1. Install: this repository and one environment (torch, braindecode, EEGDash) beside it
 git clone https://github.com/eegdash/eegdash-corpus.git && cd eegdash-corpus
-python3.11 -m venv ../eegdash-env && source ../eegdash-env/bin/activate
-pip install "eegdash @ git+https://github.com/eegdash/EEGDash.git@3f8e689e"
-bash download.sh /data                       # prints the datasets' licence terms and stops
-ACCEPT_LICENCES=1 bash download.sh /data     # accepts them and downloads
-deactivate
-
-# 2. Install the training environment (braindecode and EEGDash), beside this repository
 python3.11 -m venv ../reve-env && source ../reve-env/bin/activate
 pip install -r requirements-training.txt --extra-index-url https://download.pytorch.org/whl/cu126
+
+# 2. Download the corpus (3.75 TB) through EEGDash
+bash download.sh /data                       # prints the datasets' licence terms and stops
+ACCEPT_LICENCES=1 bash download.sh /data     # accepts them and downloads
 
 # 3. Pretrain REVE-Base with the baseline's settings (17 epochs), on one machine
 DATA=/data/eegdash-corpus-reve-v0/eegdash-corpus-reve-v0.zarr CKPT=/ckpt/reve-base-reve-v0 bash pretrain.sh
 ```
 
-**Download.** The download needs EEGDash's development version (not yet on PyPI; Python 3.11 or newer), which brings
-its own dependencies, braindecode and MNE among them; an environment of its own keeps them apart from the training
-environment's pins. Everything lands side by side in the folder you start in: this repository, `eegdash-env` and
-`reve-env`. Where there is no `python3.11` command, any Python 3.11 does in its place in the two `venv` lines, a conda
-environment's `python` for instance.
+**Install.** One environment downloads and trains: `requirements-training.txt` pins torch 2.10 (built for CUDA 12.6)
+and the development versions of braindecode and EEGDash that `training/` and `download.sh` need (not yet on PyPI).
+The repository and `reve-env` land side by side in the folder you start in. Where there is no `python3.11` command,
+any Python 3.11 does in its place in the `venv` line, a conda environment's `python` for instance.
 
 The corpus has no licence of its own; each dataset keeps its own: CC0-1.0 52, CC-BY-4.0 12, CC-BY-SA-4.0 12, GPL-3.0 1
 (Shin2017A), CC-BY-NC-4.0 1 (SparrKULee). Using the whole store means non-commercial use, share-alike for the CC-BY-SA
@@ -97,24 +93,25 @@ Each machine uses every GPU it has, so 4 machines with 4 GPUs give 16 training p
 same number of GPUs and must see the same `DATA` and `CKPT` folders; training starts once the command runs on all
 of them. A run writes the encoder, `$CKPT/run/encoder.pth`, and the loss of every step, `$CKPT/run/loss.csv`.
 
-**Results.** The baseline is REVE-Base pretrained once on eegdash-corpus-reve-v0 with REVE's own trainer, reve_eeg,
-and patches 1 and 3–12 to it (their code is at this repository's tag
-[`reve-eeg-route`](https://github.com/eegdash/eegdash-corpus/tree/reve-eeg-route)): seed 1, 17 epochs, 16 V100 GPUs (4 machines × 4),
-28 h 42 min, torch 2.10, optimiser betas 0.9 and 0.95. The same settings were then trained once with `training/`
-(braindecode and EEGDash, no reve_eeg; 26 h 15 min). Scored on seven public OpenEEGBench tasks, against the released
-REVE-Base (chance-adjusted balanced accuracy, 0 = chance; mean of 3 scoring seeds):
+**Results.** The baseline is REVE-Base pretrained once on eegdash-corpus-reve-v0 with `training/` (braindecode and
+EEGDash): seed 1, 17 epochs, 16 V100 GPUs (4 machines × 4), 26 h 15 min, torch 2.10, optimiser betas 0.9 and 0.95, 36
+data-loading workers per GPU. The same settings had been trained once before with REVE's own trainer, reve_eeg, and
+patches 1 and 3–12 to it (28 h 42 min; their code is at this repository's tag
+[`reve-eeg-route`](https://github.com/eegdash/eegdash-corpus/tree/reve-eeg-route)). Scored on seven public OpenEEGBench
+tasks, against the released REVE-Base (chance-adjusted balanced accuracy, 0 = chance; our runs the mean of 3 scoring
+seeds):
 
 | Linear probe | PhysioNet-MI | BCIC-IV-2a | BCIC-2020-3 | FACED | Mumtaz | Zyma | CHB-MIT | mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | released REVE-Base | 0.377 | 0.191 | 0.088 | 0.167 | 0.681 | 0.295 | 0.529 | **0.333** |
-| pretrained on eegdash-corpus-reve-v0 | 0.391 | 0.247 | 0.081 | 0.178 | 0.692 | 0.269 | 0.363 | **0.317** |
-| the same, trained with `training/` | 0.423 | 0.231 | 0.095 | 0.173 | 0.717 | 0.234 | 0.606 | **0.354** |
+| pretrained with reve_eeg | 0.391 | 0.247 | 0.081 | 0.178 | 0.692 | 0.269 | 0.363 | **0.317** |
+| pretrained with `training/` (the baseline) | 0.423 | 0.231 | 0.095 | 0.173 | 0.717 | 0.234 | 0.606 | **0.354** |
 
 | Full fine-tuning | PhysioNet-MI | BCIC-IV-2a | BCIC-2020-3 | FACED | Mumtaz | Zyma | CHB-MIT | mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | released REVE-Base | 0.436 | 0.352 | 0.041 | 0.183 | 0.675 | 0.323 | 0.264 | **0.325** |
-| pretrained on eegdash-corpus-reve-v0 | 0.374 | 0.322 | 0.046 | 0.166 | 0.705 | 0.127 | 0.222 | **0.280** |
-| the same, trained with `training/` | 0.401 | 0.313 | 0.057 | 0.170 | 0.621 | 0.218 | 0.144 | **0.275** |
+| pretrained with reve_eeg | 0.374 | 0.322 | 0.046 | 0.166 | 0.705 | 0.127 | 0.222 | **0.280** |
+| pretrained with `training/` (the baseline) | 0.401 | 0.313 | 0.057 | 0.170 | 0.621 | 0.218 | 0.144 | **0.275** |
 
 The released model's scores are the OpenEEGBench leaderboard's; CHB-MIT, which the leaderboard does not score, is
 the released weights run through the same scoring. The paper's two runs on eegdash-corpus-v0 averaged 0.331 (probe)
@@ -203,7 +200,7 @@ newest epochs).
 | `evaluation/export_encoder.py` | converts an `encoder.pth` (or an `encoder_epoch_<k>.pth` snapshot), reve_eeg's or `training/`'s, into braindecode's REVE state dict |
 | `evaluation/run_openeegbench.py` | scores one set of weights on OpenEEGBench (`run`), tabulates the results (`summarize`, `compare`, strategies named probe and fine-tune), checks and stages the task datasets (`cache`, `stage`) and merges a label scored on two machines (`merge`; `--same-encoder` for two exports of one encoder) |
 | `scripts/plot_loss.py` | the loss per epoch, a table and a figure, from `training/`'s per-step `loss.csv` |
-| `download.sh` | downloads the store and its tables through EEGDash once the datasets' licences are accepted; run it in EEGDash's environment (Quick start, step 1) |
+| `download.sh` | downloads the store and its tables through EEGDash once the datasets' licences are accepted; run it in the environment of Quick start, step 1 |
 | `pretrain.sh` | pretrains REVE-Base on the store with `training/`, on one machine or several: counts the GPUs and launches it under Accelerate; the same line resumes a run |
 | `training/`, `configs/reve-base.yaml` | pretraining with braindecode and EEGDash alone ([Quick start](#1-quick-start-pretrain-reve-on-the-corpus)) |
 | `tests/` | pytest suite for the scripts and `training/` |
@@ -244,8 +241,8 @@ pos = b["positions"][:]                       # (C, 3), metres
 
 ## 5. Fetch the raw corpus by name
 
-`EEGDashCorpus`, in EEGDash's development version (Quick start, step 1), fetches the raw recordings the store was
-converted from, out of the archives. EEGDash ships a copy of the corpus table, `corpus/eegdash-corpus-reve-v0.csv`,
+`EEGDashCorpus`, in EEGDash's development version (installed by Quick start, step 1), fetches the raw recordings the
+store was converted from, out of the archives. EEGDash ships a copy of the corpus table, `corpus/eegdash-corpus-reve-v0.csv`,
 so the corpus's name is enough.
 
 ```python
@@ -300,8 +297,8 @@ python evaluation/run_openeegbench.py summarize $OUTROOT/evals/openeegbench
 
 ## 7. Environment
 
-Three environments. The download runs in EEGDash's own (Quick start, step 1). `requirements-training.txt` is the
-short list that pretraining on the store needs (8 packages, the versions `requirements.txt` pins).
+Two environments. `requirements-training.txt` is the short list that downloading and pretraining need (10 packages,
+the versions `requirements.txt` pins; Quick start, step 1).
 `requirements.txt` is the environment of the scoring and the tests (its header gives the commands): Python 3.11, torch
 2.10.0 and torchaudio 2.10.0 built for CUDA 12.6 (from the PyTorch index), zarr 3.1.6, mne 1.13.2, accelerate 1.15.0,
 torch-optimi 0.3.4, open-eeg-bench 0.6.0; braindecode and eegdash are editable installs of the commits named in the

@@ -1,4 +1,5 @@
-# requirements-training.txt: what the braindecode route (training/) imports, and nothing else.
+# requirements-training.txt: what training/ and download.sh import, two of their dependencies pinned, and nothing else:
+# one environment downloads and trains.
 # Python 3.11. No reve_eeg, no Hydra.
 #
 #   pip install -r requirements-training.txt --extra-index-url https://download.pytorch.org/whl/cu126
@@ -6,11 +7,15 @@
 # Every version is the one requirements.txt pins. zarr is listed because EEGDash's store reader imports it without
 # depending on it.
 torch==2.10.0+cu126
+# torchaudio: braindecode pulls it in; unpinned, pip takes one built for another torch
+torchaudio==2.10.0+cu126
 accelerate==1.15.0
 torch-optimi==0.3.4
 pyyaml==6.0.3
 zarr==3.1.6
 numpy==2.4.6
+# huggingface_hub: the encoder's save_pretrained; unpinned, pip takes 2.x, untested
+huggingface_hub==0.36.2
 # optional, for wandb.enabled=true only (Weights & Biases, off by default): wandb==0.30.0, as requirements.txt
 
 # braindecode with REVE's block masks (braindecode#1915, merged); replace with the first release that has it.
