@@ -33,6 +33,7 @@ class EEGDashCorpus:
     def from_server(cls, corpus_id):
         with LOG.open("a") as f:
             f.write(f"from_server {corpus_id}\\n")
+        LOG.with_suffix(".threads").write_text(f"{os.environ.get('OMP_NUM_THREADS')} {os.environ.get('OPENBLAS_NUM_THREADS')}")
         return cls()
 
     def download_zarr(self, dest, *, accept_licences=False, verify="size", n_jobs=8):
@@ -93,6 +94,14 @@ def test_download_passes_the_check_and_the_parallel_files(tmp_path, stubs):
     r = run("download.sh", [str(tmp_path / "data")], {"ACCEPT_LICENCES": "1", "VERIFY": "hash", "JOBS": "32"}, stubs)
     assert r.returncode == 0, r.stderr
     assert stubs[1].read_text().splitlines()[-1].endswith("accept_licences=True verify=hash n_jobs=32")
+
+
+def test_download_caps_the_maths_threads_unless_set(tmp_path, stubs):
+    threads = stubs[1].with_suffix(".threads")
+    run("download.sh", [str(tmp_path / "data")], {}, stubs)
+    assert threads.read_text() == "1 1"
+    run("download.sh", [str(tmp_path / "data")], {"OMP_NUM_THREADS": "4", "OPENBLAS_NUM_THREADS": "2"}, stubs)
+    assert threads.read_text() == "4 2"
 
 
 def test_download_refuses_without_a_directory(stubs):
