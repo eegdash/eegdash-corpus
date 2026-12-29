@@ -143,6 +143,26 @@ def test_pretrain_on_several_machines_passes_the_rendezvous_and_the_overrides(tm
     assert line.endswith("run=run seed=3 trainer.mixed_precision=bf16 data.num_workers=16")
 
 
+def test_slurm_example_runs_pretrain_once_per_machine_with_its_index(tmp_path, stubs):
+    """pretrain.sbatch outside Slurm, with srun and scontrol stubbed: srun runs its command once per node with that
+    node's SLURM_NODEID, as Slurm does with one task per node."""
+    bin_dir, log = stubs
+    (bin_dir / "scontrol").write_text('#!/bin/bash\nprintf "n01\\nn02\\n"\n')
+    (bin_dir / "srun").write_text('#!/bin/bash\necho "srun $*" >> "$FAKE_LOG"\nwhile [[ $1 == --* ]]; do shift; done\nfor i in $(seq 0 $((SLURM_NNODES - 1))); do SLURM_NODEID=$i "$@"; done\n')
+    for f in ("scontrol", "srun"):
+        (bin_dir / f).chmod(0o755)
+    env = {"DATA": "/d/x.zarr", "CKPT": str(tmp_path / "ckpt"), "SLURM_NNODES": "2", "SLURM_JOB_NODELIST": "n[01-02]",
+           "SLURM_SUBMIT_DIR": str(REPO), "SLURM_GPUS_ON_NODE": "4", "SLURM_CPUS_PER_TASK": "32"}
+    r = run("pretrain.sbatch", ["data.num_workers=16"], env, stubs)
+    assert r.returncode == 0, r.stderr
+    lines = [c for c in log.read_text().splitlines() if c.startswith("accelerate launch")]
+    assert log.read_text().startswith("srun --ntasks-per-node=1 --cpus-per-task=32 bash -c")  # srun 22.05+ does not inherit it
+    assert [re.search(r"--machine_rank (\d)", c).group(1) for c in lines] == ["0", "1"]
+    assert all("--num_processes 8 --num_machines 2 --multi_gpu" in c and "--main_process_ip n01" in c
+               and c.endswith("run=run seed=1 data.num_workers=16") for c in lines)
+    assert run("pretrain.sbatch", [], {k: v for k, v in env.items() if k != "DATA"}, stubs).returncode != 0
+
+
 def test_pretrain_refuses_a_missing_store_or_checkpoint_directory(tmp_path, stubs):
     for env in ({"CKPT": "/c"}, {"DATA": "/d/x.zarr"}):
         r = run("pretrain.sh", [], env, stubs)

@@ -7,7 +7,12 @@ REVE-Small is the same with model.encoder.depth=4 (reve_eeg's encoder/small.yaml
 Writes <out>/<run>/: config.yaml; states/epoch_<k> (Accelerate states, the last trainer.keep_states); loss.csv (epoch, step,
 loss, lr: one row per step, an epoch's rows added once every rank's state is saved, the file replaced whole); encoder.pth (reve_eeg's key layout) and
 encoder/ (braindecode's save_pretrained), and encoder_epoch_<k>.pth and encoder_epoch_<k>/ every trainer.encoder_every
-epochs. The same command on the same <out>/<run> continues after loss.csv's last epoch (patch 9).
+epochs. The same command on the same <out>/<run> continues after loss.csv's last epoch (patch 9), on the same number of
+processes (refused otherwise).
+
+Fewer GPUs than the baseline's 16 train the same run, slower: each process still takes batches of data.tokens, and
+gradients are accumulated over trainer.reference_gpus / processes batches before each optimiser step, so every step
+sees 16 batches, at the same learning rate and with the same steps per epoch (loss.csv: one row per optimiser step).
 
 Differences from reve_eeg, one per line:
 - YAML with dotted key=value overrides, no Hydra; resume is automatic, from states/epoch_<k> (no `last` copy, no REVE_START_EPOCH).
@@ -25,6 +30,7 @@ import re
 import shutil
 import sys
 import time
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 
@@ -67,6 +73,14 @@ def export(encoder, run_dir, name):
     encoder.save_pretrained(run_dir / name)  # braindecode's REVE.from_pretrained(<dir>)
 
 
+def accumulation(reference_gpus, processes):
+    """Batches per optimiser step: the global batch of `reference_gpus` processes on `processes`."""
+    if reference_gpus % processes:
+        raise ValueError(f"trainer.reference_gpus={reference_gpus} is not a multiple of the {processes} processes: use "
+                         f"a process count that divides it (1, 2, 4, 8, 16 for 16) or set trainer.reference_gpus")
+    return reference_gpus // processes
+
+
 def main(argv=None):
     cfg = load_config(sys.argv[1:] if argv is None else argv)
     t, w = cfg["trainer"], cfg["wandb"]
@@ -77,6 +91,11 @@ def main(argv=None):
             raise SystemExit("wandb.enabled=true needs wandb (pip install wandb) and a login (wandb login)") from e
     run_dir = Path(cfg["out"]) / cfg["run"]
     states, log = run_dir / "states", run_dir / "loss.csv"
+    # rank 0 reads it before it rewrites it (below, replaced whole, so another rank never reads half a file)
+    before = yaml.safe_load((run_dir / "config.yaml").read_text()) if log.exists() else None
+    if before is not None and "processes" not in before:  # a run directory from before the key: its states' rank count
+        last = int(log.read_text().split()[-1].split(",")[0])
+        before["processes"] = len(list((states / f"epoch_{last}").glob("random_states_*.pkl"))) or None
 
     accelerator = Accelerator(mixed_precision=t["mixed_precision"] or "no",  # YAML reads no as false
                               step_scheduler_with_optimizer=False,
@@ -85,9 +104,15 @@ def main(argv=None):
     # Patch 10: Python, NumPy and torch per rank (masks, noise, dropout); DDP broadcasts rank 0's weights.
     set_seed(cfg["seed"] * 1000 + accelerator.process_index)
     accelerator.print(f"seed {cfg['seed']} (torch: seed * 1000 + rank)")
+    accum = accumulation(t["reference_gpus"], accelerator.num_processes)
+    if before is not None and before["processes"] not in (None, accelerator.num_processes):
+        raise ValueError(f"this run was launched on {before['processes']} processes, this launch has "
+                         f"{accelerator.num_processes}: resume with the same number or start a new run")
+    cfg["processes"] = accelerator.num_processes  # recorded in config.yaml for the check above
     if accelerator.is_main_process:
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (run_dir / "config.tmp").write_text(yaml.safe_dump(cfg, sort_keys=False))
+        (run_dir / "config.tmp").replace(run_dir / "config.yaml")
     if w["enabled"]:  # rank 0 only
         accelerator.init_trackers(w["project"], config=cfg, init_kwargs={"wandb": {
             "entity": w["entity"], "name": w["name"], "id": w["id"], "resume": "allow", "dir": w["dir"], "mode": w["mode"]}})
@@ -95,11 +120,15 @@ def main(argv=None):
     mae = ReveMAE(REVE(**cfg["model"]["encoder"]), **cfg["model"]["decoder"], **cfg["mae"])
     loader = build_loader(MaskedWindows(open_store(cfg), cfg), cfg, seed=cfg["seed"],
                           rank=accelerator.process_index, world=accelerator.num_processes)  # this process's batches
-    steps = len(loader)  # reve_eeg: len(sampler) // (n_gpus * n_nodes)
+    steps = len(loader) // accum  # optimiser steps per epoch; reve_eeg: len(sampler) // (n_gpus * n_nodes), accum 1
+    if steps == 0:
+        raise ValueError(f"{len(loader)} batches per process and {accum} batches a step leave no step in an epoch: "
+                         "train on more data, or lower data.tokens (smaller batches)")
     optimizer = build_optimizer(mae, cfg)
     scheduler = build_scheduler(optimizer, cfg, steps)
     mae, optimizer, scheduler = accelerator.prepare(mae, optimizer, scheduler)  # not the loader: it is sharded
-    accelerator.print(f"windows {len(loader.dataset)}  steps per epoch {steps}  processes {accelerator.num_processes}")
+    accelerator.print(f"windows {len(loader.dataset)}  steps per epoch {steps}  processes {accelerator.num_processes}  "
+                      f"batches per step {accum}")
 
     first = 0
     if log.exists():  # patch 9: loss.csv's last epoch, written once its state was saved
@@ -107,7 +136,7 @@ def main(argv=None):
         last = int(log.read_text().split()[-1].split(",")[0])
         accelerator.load_state(states / f"epoch_{last}")
         if (saved := scheduler.scheduler.lr_lambdas[0].__dict__) != fresh:
-            raise ValueError(f"saved schedule {saved} differs from this launch's {fresh}: the process count, the store "
+            raise ValueError(f"saved schedule {saved} differs from this launch's {fresh}: the process count, trainer.reference_gpus, the store "
                              "or the learning rate changed; resume with the same ones or start a new run")
         first = last + 1
         accelerator.print(f"resuming at epoch {first} of {t['epochs']}")
@@ -116,15 +145,24 @@ def main(argv=None):
     for epoch in range(first, t["epochs"]):
         loader.batch_sampler.set_epoch(epoch)  # patch 10: the order of (seed, epoch) alone, so a resume shuffles alike
         rows, start, ema = [], time.time(), None
-        for step, batch in enumerate(loader):
-            optimizer.zero_grad()
-            loss = mae(*(v.to(accelerator.device) for v in batch))  # x, pos, masked, unmasked
-            accelerator.backward(loss)
+        losses = []
+        for i, batch in enumerate(loader):
+            if i == steps * accum:  # a last incomplete group of batches is dropped, as unequal shards are
+                break
+            step, sync = divmod(i, accum)[0], (i + 1) % accum == 0
+            with nullcontext() if sync else accelerator.no_sync(mae):  # gradients averaged across processes once a step
+                loss = mae(*(v.to(accelerator.device) for v in batch))  # x, pos, masked, unmasked
+                accelerator.backward(loss / accum)
+            losses.append(loss.item())
+            if not sync:
+                continue
             accelerator.clip_grad_norm_(mae.parameters(), t["grad_clip_norm"])
             optimizer.step()
+            optimizer.zero_grad()
             lr = optimizer.param_groups[0]["lr"]
             scheduler.step()
-            rows.append((epoch, step, loss.item(), lr))
+            rows.append((epoch, step, sum(losses) / accum, lr))
+            losses = []
             ema = rows[-1][2] if ema is None else 0.95 * ema + 0.05 * rows[-1][2]  # reve_eeg's loss_ema, per epoch
             if step % t["log_every"] == 0:
                 accelerator.print(f"epoch {epoch} step {step}/{steps} loss {rows[-1][2]:.4f} lr {lr:.3g} "

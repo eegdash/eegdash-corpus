@@ -71,6 +71,7 @@ trainer:
   log_every: 100             # print the loss every N steps (patch 6)
   encoder_every: 5           # encoder snapshot every N epochs, 0 = off (train.sh's default, patch 7; the baseline ran 2)
   keep_states: 5             # epoch states kept (checkpointing.max_states)
+  reference_gpus: 16         # the baseline's 16 GPUs: fewer accumulate 16 / GPUs batches a step (the same batches a step, slower)
 
 wandb:                       # Weights & Biases, off by default; optional dependency (pip install wandb==0.30.0), login yours (wandb login)
   enabled: false             # true logs reve_eeg's keys (epoch, it, loss, loss_ema, lr) every trainer.log_every steps, rank 0

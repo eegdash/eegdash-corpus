@@ -33,7 +33,8 @@ def on_cpu():
 def train(store, out, *extra):
     from training.train import main
 
-    main(["--config", str(ROOT / "configs/reve-base.yaml"), f"data.path={store}", "run=r", f"out={out}", *TINY, *extra])
+    main(["--config", str(ROOT / "configs/reve-base.yaml"), f"data.path={store}", "run=r", f"out={out}", *TINY,
+          "trainer.reference_gpus=1", *extra])  # one process, one batch a step
     return out / "r"
 
 
@@ -75,6 +76,60 @@ def test_resume_repeats_the_uninterrupted_epoch(two_epochs, store, tmp_path):
     assert rows(out / "r") == rows(two_epochs)  # every step's loss and learning rate, bit for bit
     with pytest.raises(ValueError, match="saved schedule"):
         train(store, out, "trainer.epochs=3", "optimizer.lr=1e-3")  # patch 9b: another peak is refused
+
+
+def test_accumulation_keeps_the_reference_global_batch():
+    from training.train import accumulation
+
+    assert [accumulation(16, n) for n in (1, 2, 4, 8, 16)] == [16, 8, 4, 2, 1]
+    for n in (3, 32):
+        with pytest.raises(ValueError, match="not a multiple"):
+            accumulation(16, n)
+
+
+def test_fewer_processes_accumulate_batches_before_each_step(store, tmp_path, monkeypatch):
+    """One process standing in for two (trainer.reference_gpus=2): two backward passes of half the loss, then one clip and
+    one optimiser step; 9 batches give 4 steps an epoch (the ninth dropped), loss.csv one row a step with the pair's mean,
+    the schedule over the 4 steps."""
+    from accelerate import Accelerator
+
+    events, backward, clip = [], Accelerator.backward, Accelerator.clip_grad_norm_
+    monkeypatch.setattr(Accelerator, "backward", lambda self, loss, **kw: (events.append(("b", loss.item())), backward(self, loss, **kw))[1])
+    monkeypatch.setattr(Accelerator, "clip_grad_norm_", lambda self, p, m, **kw: (events.append(("c", None)), clip(self, p, m, **kw))[1])
+    run = train(store, tmp_path, "trainer.reference_gpus=2")
+    assert [e for e, _ in events] == ["b", "b", "c"] * 8
+    r = rows(run)
+    assert [(e, s) for e, s, _, _ in r] == [(e, s) for e in (0, 1) for s in range(4)]
+    halves = [v for e, v in events if e == "b"]
+    assert [loss for _, _, loss, _ in r] == pytest.approx([halves[i] + halves[i + 1] for i in range(0, 16, 2)])
+    assert r[0][3] == pytest.approx(1e-5) and r[1][3] == pytest.approx(2.4e-4)  # warm-up 0.3 of 4 steps: one step
+
+
+def test_resume_refuses_another_process_count(store, tmp_path):
+    run = train(store, tmp_path, "trainer.epochs=1")
+    cfg = yaml.safe_load((run / "config.yaml").read_text())
+    assert cfg["processes"] == 1
+    (run / "config.yaml").write_text(yaml.safe_dump({**cfg, "processes": 2}))  # as if launched on two
+    with pytest.raises(ValueError, match="launched on 2 processes"):
+        train(store, tmp_path)
+
+
+def test_a_run_from_before_the_process_record_is_checked_by_its_states(store, tmp_path):
+    """config.yaml without `processes` (written before the key): the rank count of the last state decides."""
+    import shutil
+
+    run = train(store, tmp_path, "trainer.epochs=1")
+    cfg = yaml.safe_load((run / "config.yaml").read_text())
+    del cfg["processes"]
+    (run / "config.yaml").write_text(yaml.safe_dump(cfg))
+    shutil.copy(run / "states/epoch_0/random_states_0.pkl", run / "states/epoch_0/random_states_1.pkl")  # two ranks
+    with pytest.raises(ValueError, match="launched on 2 processes"):
+        train(store, tmp_path)
+
+
+def test_an_epoch_without_a_step_is_refused(store, tmp_path):
+    with pytest.raises(ValueError, match="no step in an epoch"):
+        train(store, tmp_path, "trainer.reference_gpus=16")  # 9 batches, 16 a step
 
 
 def test_wandb_off_by_default_and_on_logs_reve_eeg_keys(store, tmp_path, monkeypatch):
@@ -120,7 +175,7 @@ def test_two_process_launch(store, tmp_path):
     env = dict(os.environ, ACCELERATE_USE_CPU="true", TRACE=str(tmp_path), PYTHONPATH=os.pathsep.join([str(ROOT), *sys.path]))
     cmd = [sys.executable, "-m", "accelerate.commands.launch", "--multi_gpu", "--num_processes", "2", "--num_machines", "1",
            "--mixed_precision", "no", "--dynamo_backend", "no", __file__,
-           "--config", str(ROOT / "configs/reve-base.yaml"), f"data.path={store}", "run=r", f"out={tmp_path}", *TINY]
+           "--config", str(ROOT / "configs/reve-base.yaml"), f"data.path={store}", "run=r", f"out={tmp_path}", *TINY, "trainer.reference_gpus=2"]
     r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
     got = rows(tmp_path / "r")  # 4 + 5 batches over 2 ranks: 4 steps each (one dropped), rank 0's losses
@@ -165,7 +220,7 @@ def test_config_holds_the_baseline_settings():
         "optimizer": {"lr": 2.4e-4, "weight_decay": 0.01, "betas": [0.9, 0.95], "eps": 1e-9},
         "scheduler": {"warmup": 0.1, "cooldown": 0.1, "start_lr": 1e-5, "end_lr": 1e-6},
         "trainer": {"epochs": 17, "mixed_precision": "fp16", "grad_clip_norm": 5.0, "log_every": 100,
-                    "encoder_every": 5, "keep_states": 5},
+                    "encoder_every": 5, "keep_states": 5, "reference_gpus": 16},
         "seed": None,  # required on the command line; pretrain.sh's default 1
     }
 

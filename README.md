@@ -93,6 +93,31 @@ Each machine uses every GPU it has, so 4 machines with 4 GPUs give 16 training p
 same number of GPUs and must see the same `DATA` and `CKPT` folders; training starts once the command runs on all
 of them. A run writes the encoder, `$CKPT/run/encoder.pth`, and the loss of every step, `$CKPT/run/loss.csv`.
 
+**On a Slurm cluster.** `pretrain.sbatch` starts the four lines above as one job: one task per machine, each running
+`pretrain.sh` with its index. Set its `#SBATCH` lines for your site (an account, a partition, the GPU option), then,
+from this folder:
+
+```bash
+DATA=/data/eegdash-corpus-reve-v0/eegdash-corpus-reve-v0.zarr CKPT=/ckpt/reve-base-reve-v0 sbatch pretrain.sbatch
+```
+
+Settings go after the script name (`sbatch pretrain.sbatch data.num_workers=16`). `download.sh` needs no GPU and runs
+for hours: a CPU job suits it (`sbatch --wrap 'ACCEPT_LICENCES=1 bash download.sh /data'`), as does the install where
+login nodes allow no heavy work.
+
+**Fewer GPUs.** Each process takes batches of `data.tokens` channel-windows, and every optimiser step averages the
+gradients of 16 batches, as on the baseline's 16 GPUs: with fewer GPUs, each accumulates 16 / GPUs batches before a
+step (`trainer.reference_gpus`, 16). Every step then reads the same 16 batches as on 16 GPUs, at the same learning rate
+and with the same steps per epoch, only slower: an epoch took about 1.5 h on 16 V100 (26 h 15 min for 17 epochs), so
+about four times that on 4 (an estimate, not measured). The number of GPUs must divide 16.
+
+**Saving and resuming.** A state is saved at the end of every epoch only: a run stopped before its first epoch ends
+saves nothing, so give a job a time limit longer than one epoch. To try the setup in minutes, train on one small
+dataset with smaller batches: `bash pretrain.sh data.datasets=nm000138 data.tokens=160 trainer.epochs=1` (AlexMI,
+1.1 h; at the default batch size it would make less than one step). Run the same command again after
+an interruption, with the same `CKPT`, `SEED`, settings and number of GPUs: it continues after its last saved epoch.
+Another number of GPUs is refused, since it would change which process reads which windows.
+
 **Results.** The baseline is REVE-Base pretrained once on eegdash-corpus-reve-v0 with `training/` (braindecode and
 EEGDash): seed 1, 17 epochs, 16 V100 GPUs (4 machines × 4), 26 h 15 min, torch 2.10, optimiser betas 0.9 and 0.95, 36
 data-loading workers per GPU. The same settings had been trained once before with REVE's own trainer, reve_eeg, and
@@ -136,8 +161,8 @@ pip install -r requirements-training.txt --extra-index-url https://download.pyto
 accelerate launch -m training.train --config configs/reve-base.yaml data.path=<store>.zarr run=<name> out=<dir> seed=1
 ```
 
-The same command continues a run after its last saved epoch. `<out>/<run>/` holds `loss.csv` (epoch, step, loss and
-learning rate, one row per step; `scripts/plot_loss.py` reads it), `states/epoch_<k>` (the last 5 epochs' states),
+The same command, on the same number of GPUs, continues a run after its last saved epoch. `<out>/<run>/` holds
+`loss.csv` (epoch, step, loss and learning rate, one row per optimiser step; `scripts/plot_loss.py` reads it), `states/epoch_<k>` (the last 5 epochs' states),
 `encoder/` (loads with braindecode's `REVE.from_pretrained`) and `encoder.pth` (reve_eeg's layout). A full run on
 16 V100 scores as the baseline does (Results, above).
 
@@ -177,7 +202,7 @@ DATA=<store> CKPT=<directory> bash pretrain.sh
 | setting | default | meaning |
 |---|---|---|
 | `DATA` | required | The store, `…/eegdash-corpus-reve-v0.zarr`; `download.sh` prints the path. |
-| `CKPT` | required | The directory the run writes to. Run again with the same one, the same `SEED` and the same settings, the run continues after its last saved epoch. |
+| `CKPT` | required | The directory the run writes to. Run again with the same one, the same `SEED`, the same settings and the same number of GPUs, the run continues after its last saved epoch. |
 | `SEED` | `1` | Seeds the weights and the batch order. The baseline used 1, the paper's two runs on v0 2 and 3. |
 | `GPUS` | all of the machine's | The number of GPUs to use on each machine. Fewer than the machine has: the first ones, or those `CUDA_VISIBLE_DEVICES` names. |
 | `NNODES` | `1` | The number of machines. |

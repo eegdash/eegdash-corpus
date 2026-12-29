@@ -12,7 +12,7 @@
 #
 # SEED (default 1) seeds the weights and the batch order. Any other setting of configs/reve-base.yaml is a key=value
 # after the command (bash pretrain.sh trainer.mixed_precision=bf16 data.num_workers=16). Run again with the same CKPT,
-# SEED and settings, it continues after the last saved epoch. It writes $CKPT/run/encoder.pth (the pretrained encoder)
+# SEED, settings and number of GPUs, it continues after the last saved epoch. It writes $CKPT/run/encoder.pth (the pretrained encoder)
 # and $CKPT/run/loss.csv.
 set -euo pipefail
 cd "$(dirname "$0")"
