@@ -37,8 +37,8 @@ def build_optimizer(model, cfg):
 
 
 def build_scheduler(optimizer, cfg, steps_per_epoch):
-    """LambdaLR stepped once per batch; `steps_per_epoch` is the batches per process per epoch (reve_eeg's
-    `len(sampler) // (n_gpus * n_nodes)`), the peak `optimizer.lr`."""
+    """LambdaLR stepped once per optimiser step; `steps_per_epoch` is the optimiser steps per epoch (reve_eeg's
+    `len(sampler) // (n_gpus * n_nodes)`, one batch a step), the peak `optimizer.lr`."""
     s = cfg["scheduler"]
     return torch.optim.lr_scheduler.LambdaLR(optimizer, Trapezoid(
         steps_per_epoch, cfg["optimizer"]["lr"], s["warmup"], s["cooldown"], s["start_lr"], s["end_lr"]))
